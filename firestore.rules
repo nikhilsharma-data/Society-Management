@@ -1,0 +1,892 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // Pillar 0: Global Safety Net (Default Deny)
+    // -------------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Hardened Global Helpers
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // Sai Mansarovar CHS: Wing A1 (A1-101..A1-704) & Wing A2 (A2-101..A2-704)
+    function isValidFlatId(id) {
+      return id is string && id.size() == 6 && id.matches('^A[12]-[1-7]0[1-4]$');
+    }
+
+    // Allows App Owner to cleanly delete legacy A/B test flats during migration
+    function isLegacyOrValidFlatId(id) {
+      return id is string && id.size() >= 5 && id.size() <= 6 && id.matches('^(A[12]|[AB])-[1-7]0[1-4]$');
+    }
+
+    function isValidMonth(m) {
+      return m is string && m.size() == 7 && m.matches('^[0-9]{4}-[0-9]{2}$');
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidCommitteeList(list) {
+      return list is list && list.size() <= 10 && (list.size() == 0 || (list[0] is string && list[0].size() <= 128));
+    }
+
+    // App Owner (Super Admin) — full control over roles, resets, and all approvals
+    function isAppOwner() {
+      return isVerifiedUser() && request.auth.token.email == 'nikhilsharma9653341@gmail.com';
+    }
+
+    // Committee Staff (App Owner, Secretary, Treasurer, Accountant) — full operational access
+    function isCommitteeStaff() {
+      return isAppOwner() || (
+        isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Approval Authority (App Owner, Secretary, Treasurer) — approves resident requests, submissions, UTRs, purges
+    function canApprove() {
+      return isAppOwner() || (
+        isVerifiedUser()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role in ['secretary', 'treasurer']
+      );
+    }
+
+    function isApprovedMember() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.status == 'approved';
+    }
+
+    // Pillar 8 Cost-Optimization: zero get()/exists() in list rules
+    function isCommitteeMemberInResource() {
+      return isAppOwner() || (
+        isVerifiedUser() && request.auth.uid in existing().committeeUids
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Pillar 2: Standalone Validation Blueprints (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+    function isValidBuildingConfig(data) {
+      return data.keys().hasAll([
+        'buildingName', 'address', 'registrationNo', 'totalFlats',
+        'defaultMaintenanceAmount', 'sinkingFundAmount',
+        'applyNonOccupancyCharge', 'nonOccupancyPercent',
+        'openingBankBalance', 'openingCashBalance',
+        'upiId', 'bankName', 'accountNumber', 'ifscCode', 'secretaryName',
+        'initialized', 'committeeUids', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'buildingName', 'address', 'registrationNo', 'totalFlats',
+        'defaultMaintenanceAmount', 'sinkingFundAmount',
+        'applyNonOccupancyCharge', 'nonOccupancyPercent',
+        'openingBankBalance', 'openingCashBalance',
+        'upiId', 'bankName', 'accountNumber', 'ifscCode', 'secretaryName',
+        'initialized', 'committeeUids', 'updatedAt'
+      ])
+      && isValidString(data.buildingName, 1, 80)
+      && isValidString(data.address, 1, 200)
+      && isValidString(data.registrationNo, 0, 60)
+      && data.totalFlats is number && data.totalFlats == 56
+      && data.defaultMaintenanceAmount is number && data.defaultMaintenanceAmount >= 0 && data.defaultMaintenanceAmount <= 100000
+      && data.sinkingFundAmount is number && data.sinkingFundAmount >= 0 && data.sinkingFundAmount <= 50000
+      && data.applyNonOccupancyCharge is bool
+      && data.nonOccupancyPercent is number && data.nonOccupancyPercent >= 0 && data.nonOccupancyPercent <= 10
+      && data.openingBankBalance is number && data.openingBankBalance >= -100000000 && data.openingBankBalance <= 500000000
+      && data.openingCashBalance is number && data.openingCashBalance >= -10000000 && data.openingCashBalance <= 50000000
+      && isValidString(data.upiId, 0, 100)
+      && isValidString(data.bankName, 0, 100)
+      && isValidString(data.accountNumber, 0, 40)
+      && isValidString(data.ifscCode, 0, 20)
+      && isValidString(data.secretaryName, 0, 80)
+      && data.initialized is bool
+      && isValidCommitteeList(data.committeeUids)
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidBuildingSummary(data) {
+      return data.keys().hasAll([
+        'totalFlats', 'ownerOccupiedCount', 'rentedCount', 'emptyCount',
+        'currentMonth', 'totalBilled', 'totalCollected', 'unpaidFlatsCount',
+        'totalArrears', 'totalExpenses', 'bankBalance', 'cashBalance', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'totalFlats', 'ownerOccupiedCount', 'rentedCount', 'emptyCount',
+        'currentMonth', 'totalBilled', 'totalCollected', 'unpaidFlatsCount',
+        'totalArrears', 'totalExpenses', 'bankBalance', 'cashBalance', 'updatedAt'
+      ])
+      && data.totalFlats is number && data.totalFlats >= 0 && data.totalFlats <= 56
+      && data.ownerOccupiedCount is number && data.ownerOccupiedCount >= 0 && data.ownerOccupiedCount <= 56
+      && data.rentedCount is number && data.rentedCount >= 0 && data.rentedCount <= 56
+      && data.emptyCount is number && data.emptyCount >= 0 && data.emptyCount <= 56
+      && isValidMonth(data.currentMonth)
+      && data.totalBilled is number && data.totalBilled >= 0
+      && data.totalCollected is number && data.totalCollected >= 0
+      && data.unpaidFlatsCount is number && data.unpaidFlatsCount >= 0 && data.unpaidFlatsCount <= 56
+      && data.totalArrears is number && data.totalArrears >= 0
+      && data.totalExpenses is number && data.totalExpenses >= 0
+      && data.bankBalance is number
+      && data.cashBalance is number
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidBuildingDirectory(data) {
+      return data.keys().hasAll(['items', 'updatedAt'])
+      && data.keys().hasOnly(['items', 'updatedAt'])
+      && data.items is list && data.items.size() <= 56
+      && (data.items.size() == 0 || data.items[0] is map)
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidNoticeBoard(data) {
+      return data.keys().hasAll(['items', 'updatedAt'])
+      && data.keys().hasOnly(['items', 'updatedAt'])
+      && data.items is list && data.items.size() <= 25
+      && (data.items.size() == 0 || data.items[0] is map)
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidBuildingRouting(data) {
+      return data.keys().hasAll(['committeeUids', 'updatedAt'])
+      && data.keys().hasOnly(['committeeUids', 'updatedAt'])
+      && isValidCommitteeList(data.committeeUids)
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'role', 'designation', 'createdAt'])
+      && data.keys().hasOnly(['uid', 'email', 'name', 'role', 'designation', 'createdAt'])
+      && data.uid == uid && isValidId(data.uid)
+      && isValidString(data.email, 3, 120)
+      && isValidString(data.name, 1, 80)
+      && data.role in ['secretary', 'treasurer', 'accountant']
+      && isValidString(data.designation, 1, 50)
+      && data.createdAt is timestamp;
+    }
+
+    function isValidBuildingMember(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'flatId', 'memberType', 'status', 'committeeUids', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['uid', 'email', 'name', 'flatId', 'memberType', 'status', 'committeeUids', 'createdAt', 'updatedAt'])
+      && data.uid == uid && isValidId(data.uid)
+      && isValidString(data.email, 3, 120)
+      && isValidString(data.name, 1, 80)
+      && isValidFlatId(data.flatId)
+      && data.memberType in ['owner', 'tenant', 'committee']
+      && data.status in ['approved', 'revoked']
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidAccessRequest(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'requestedFlatId', 'memberType', 'phone', 'note', 'status', 'committeeUids', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['uid', 'email', 'name', 'requestedFlatId', 'memberType', 'phone', 'note', 'status', 'committeeUids', 'createdAt', 'updatedAt'])
+      && data.uid == uid && isValidId(data.uid)
+      && isValidString(data.email, 3, 120)
+      && isValidString(data.name, 1, 80)
+      && isValidFlatId(data.requestedFlatId)
+      && data.memberType in ['owner', 'tenant']
+      && isValidString(data.phone, 7, 20)
+      && isValidString(data.note, 0, 240)
+      && data.status in ['pending', 'approved', 'rejected']
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidFlat(data, flatId) {
+      return data.keys().hasAll([
+        'flatNumber', 'wing', 'floor', 'bhkType', 'areaSqFt', 'occupancyStatus',
+        'ownerName', 'tenantName', 'parkingSlot', 'vehicleNumbers',
+        'monthlyMaintenance', 'residentUid', 'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'flatNumber', 'wing', 'floor', 'bhkType', 'areaSqFt', 'occupancyStatus',
+        'ownerName', 'tenantName', 'parkingSlot', 'vehicleNumbers',
+        'monthlyMaintenance', 'residentUid', 'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.flatNumber == flatId && isValidFlatId(data.flatNumber)
+      && data.wing in ['A1', 'A2']
+      && data.floor is number && data.floor >= 1 && data.floor <= 7
+      && data.bhkType in ['1 BHK', '2 BHK']
+      && data.areaSqFt is number && data.areaSqFt >= 300 && data.areaSqFt <= 5000
+      && data.occupancyStatus in ['owner_occupied', 'rented', 'empty']
+      && isValidString(data.ownerName, 1, 80)
+      && isValidString(data.tenantName, 0, 80)
+      && isValidString(data.parkingSlot, 0, 20)
+      && data.vehicleNumbers is list && data.vehicleNumbers.size() <= 4
+      && (data.vehicleNumbers.size() == 0 || (data.vehicleNumbers[0] is string && data.vehicleNumbers[0].size() <= 20))
+      && data.monthlyMaintenance is number && data.monthlyMaintenance >= 0 && data.monthlyMaintenance <= 100000
+      && isValidString(data.residentUid, 0, 128)
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidFlatPrivateContacts(data, flatId) {
+      return data.keys().hasAll([
+        'flatId', 'ownerPhone', 'ownerEmail', 'tenantPhone', 'leaseStart', 'leaseEnd',
+        'policeVerified', 'monthlyRent', 'emptySince', 'emptyKeyHolder', 'emptyKeyPhone',
+        'notes', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'flatId', 'ownerPhone', 'ownerEmail', 'tenantPhone', 'leaseStart', 'leaseEnd',
+        'policeVerified', 'monthlyRent', 'emptySince', 'emptyKeyHolder', 'emptyKeyPhone',
+        'notes', 'updatedAt'
+      ])
+      && data.flatId == flatId && isValidFlatId(data.flatId)
+      && isValidString(data.ownerPhone, 0, 20)
+      && isValidString(data.ownerEmail, 0, 120)
+      && isValidString(data.tenantPhone, 0, 20)
+      && isValidString(data.leaseStart, 0, 20)
+      && isValidString(data.leaseEnd, 0, 20)
+      && data.policeVerified is bool
+      && data.monthlyRent is number && data.monthlyRent >= 0 && data.monthlyRent <= 500000
+      && isValidString(data.emptySince, 0, 20)
+      && isValidString(data.emptyKeyHolder, 0, 80)
+      && isValidString(data.emptyKeyPhone, 0, 20)
+      && isValidString(data.notes, 0, 500)
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidMaintenanceBill(data, billId) {
+      return data.keys().hasAll([
+        'billId', 'flatId', 'billingMonth', 'ownerName', 'occupancyStatus',
+        'baseAmount', 'sinkingFund', 'nonOccupancyCharge', 'lateFee', 'totalAmount', 'amountPaid',
+        'status', 'dueDate', 'paymentMode', 'paymentRef', 'receiptNo', 'paidDate',
+        'residentUid', 'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'billId', 'flatId', 'billingMonth', 'ownerName', 'occupancyStatus',
+        'baseAmount', 'sinkingFund', 'nonOccupancyCharge', 'lateFee', 'totalAmount', 'amountPaid',
+        'status', 'dueDate', 'paymentMode', 'paymentRef', 'receiptNo', 'paidDate',
+        'residentUid', 'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.billId == billId && isValidId(data.billId) && data.billId.size() <= 40
+      && isValidFlatId(data.flatId)
+      && isValidMonth(data.billingMonth)
+      && isValidString(data.ownerName, 1, 80)
+      && data.occupancyStatus in ['owner_occupied', 'rented', 'empty']
+      && data.baseAmount is number && data.baseAmount >= 0 && data.baseAmount <= 100000
+      && data.sinkingFund is number && data.sinkingFund >= 0 && data.sinkingFund <= 50000
+      && data.nonOccupancyCharge is number && data.nonOccupancyCharge >= 0 && data.nonOccupancyCharge <= 10000
+      && data.lateFee is number && data.lateFee >= 0 && data.lateFee <= 50000
+      && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 200000
+      && data.amountPaid is number && data.amountPaid >= 0 && data.amountPaid <= 200000
+      && data.status in ['unpaid', 'pending_verification', 'partial', 'paid']
+      && isValidString(data.dueDate, 0, 20)
+      && data.paymentMode in ['', 'UPI', 'Bank Transfer', 'Cash', 'Cheque']
+      && isValidString(data.paymentRef, 0, 80)
+      && isValidString(data.receiptNo, 0, 40)
+      && isValidString(data.paidDate, 0, 20)
+      && isValidString(data.residentUid, 0, 128)
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidExpense(data, expenseId) {
+      return data.keys().hasAll([
+        'expenseId', 'date', 'billingMonth', 'category', 'title', 'vendorName',
+        'amount', 'paymentMode', 'voucherRef', 'notes', 'recordedByUid',
+        'recordedByName', 'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'expenseId', 'date', 'billingMonth', 'category', 'title', 'vendorName',
+        'amount', 'paymentMode', 'voucherRef', 'notes', 'recordedByUid',
+        'recordedByName', 'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.expenseId == expenseId && isValidId(data.expenseId) && data.expenseId.size() <= 64
+      && isValidString(data.date, 8, 20)
+      && isValidMonth(data.billingMonth)
+      && data.category in [
+        'Security & Watchman', 'Common Electricity', 'Water & Tanker',
+        'Lift AMC', 'Housekeeping', 'Repairs & Maintenance', 'Office & Admin', 'Other'
+      ]
+      && isValidString(data.title, 1, 120)
+      && isValidString(data.vendorName, 0, 80)
+      && data.amount is number && data.amount > 0 && data.amount <= 5000000
+      && data.paymentMode in ['Bank', 'Cash']
+      && isValidString(data.voucherRef, 0, 80)
+      && isValidString(data.notes, 0, 400)
+      && isValidId(data.recordedByUid)
+      && isValidString(data.recordedByName, 1, 80)
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidNotice(data) {
+      return data.keys().hasAll([
+        'title', 'body', 'category', 'pinned', 'authorUid', 'authorName',
+        'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'title', 'body', 'category', 'pinned', 'authorUid', 'authorName',
+        'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && isValidString(data.title, 1, 120)
+      && isValidString(data.body, 1, 2000)
+      && data.category in ['General', 'Maintenance', 'Water & Power', 'Meeting', 'Urgent']
+      && data.pinned is bool
+      && isValidId(data.authorUid)
+      && isValidString(data.authorName, 1, 80)
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidComplaint(data) {
+      return data.keys().hasAll([
+        'flatId', 'residentUid', 'residentName', 'category', 'title',
+        'description', 'status', 'adminRemarks', 'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'flatId', 'residentUid', 'residentName', 'category', 'title',
+        'description', 'status', 'adminRemarks', 'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && isValidFlatId(data.flatId)
+      && isValidId(data.residentUid)
+      && isValidString(data.residentName, 1, 80)
+      && data.category in ['Plumbing', 'Electrical', 'Lift', 'Security', 'Housekeeping', 'Parking', 'Other']
+      && isValidString(data.title, 1, 120)
+      && isValidString(data.description, 1, 1000)
+      && data.status in ['pending_approval', 'open', 'in_progress', 'resolved', 'rejected']
+      && isValidString(data.adminRemarks, 0, 500)
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidChangeRequest(data, requestId) {
+      return data.keys().hasAll([
+        'requestId', 'flatId', 'residentUid', 'residentName', 'requestType',
+        'summary', 'proposedVehicleNumbers', 'details', 'status',
+        'reviewedByUid', 'reviewedByName', 'reviewNote', 'committeeUids',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'requestId', 'flatId', 'residentUid', 'residentName', 'requestType',
+        'summary', 'proposedVehicleNumbers', 'details', 'status',
+        'reviewedByUid', 'reviewedByName', 'reviewNote', 'committeeUids',
+        'createdAt', 'updatedAt'
+      ])
+      && data.requestId == requestId && isValidId(data.requestId) && data.requestId.size() <= 64
+      && isValidFlatId(data.flatId)
+      && isValidId(data.residentUid)
+      && isValidString(data.residentName, 1, 80)
+      && data.requestType in ['vehicle_update', 'contact_update', 'general_record']
+      && isValidString(data.summary, 1, 120)
+      && data.proposedVehicleNumbers is list && data.proposedVehicleNumbers.size() <= 4
+      && (data.proposedVehicleNumbers.size() == 0 || (data.proposedVehicleNumbers[0] is string && data.proposedVehicleNumbers[0].size() <= 20))
+      && isValidString(data.details, 1, 600)
+      && data.status in ['pending_approval', 'approved', 'rejected']
+      && isValidString(data.reviewedByUid, 0, 128)
+      && isValidString(data.reviewedByName, 0, 80)
+      && isValidString(data.reviewNote, 0, 300)
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidArchiveRecord(data, archiveId) {
+      return data.keys().hasAll([
+        'archiveId', 'label', 'cutoffMonth', 'billsCount', 'expensesCount',
+        'totalBilled', 'totalCollected', 'bankCollections', 'cashCollections',
+        'bankExpenses', 'cashExpenses', 'netDeltaBank', 'netDeltaCash',
+        'purged', 'archivedByUid', 'archivedByName', 'committeeUids', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'archiveId', 'label', 'cutoffMonth', 'billsCount', 'expensesCount',
+        'totalBilled', 'totalCollected', 'bankCollections', 'cashCollections',
+        'bankExpenses', 'cashExpenses', 'netDeltaBank', 'netDeltaCash',
+        'purged', 'archivedByUid', 'archivedByName', 'committeeUids', 'createdAt'
+      ])
+      && data.archiveId == archiveId && isValidId(data.archiveId) && data.archiveId.size() <= 64
+      && isValidString(data.label, 1, 100)
+      && isValidMonth(data.cutoffMonth)
+      && data.billsCount is number && data.billsCount >= 0 && data.billsCount <= 100000
+      && data.expensesCount is number && data.expensesCount >= 0 && data.expensesCount <= 100000
+      && data.totalBilled is number && data.totalBilled >= 0
+      && data.totalCollected is number && data.totalCollected >= 0
+      && data.bankCollections is number && data.bankCollections >= 0
+      && data.cashCollections is number && data.cashCollections >= 0
+      && data.bankExpenses is number && data.bankExpenses >= 0
+      && data.cashExpenses is number && data.cashExpenses >= 0
+      && data.netDeltaBank is number
+      && data.netDeltaCash is number
+      && data.purged is bool
+      && isValidId(data.archivedByUid)
+      && isValidString(data.archivedByName, 1, 80)
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    // 1. Building singletons: /building/config, /building/summary, /building/directory, /building/noticeBoard
+    match /building/config {
+      allow get: if isCommitteeStaff() || isApprovedMember();
+      allow create: if isVerifiedUser()
+        && isValidBuildingConfig(incoming())
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff();
+      allow update: if isVerifiedUser()
+        && isValidBuildingConfig(incoming())
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'buildingName', 'address', 'registrationNo', 'totalFlats',
+          'defaultMaintenanceAmount', 'sinkingFundAmount',
+          'applyNonOccupancyCharge', 'nonOccupancyPercent',
+          'openingBankBalance', 'openingCashBalance',
+          'upiId', 'bankName', 'accountNumber', 'ifscCode', 'secretaryName',
+          'initialized', 'committeeUids', 'updatedAt'
+        ]);
+    }
+
+    match /building/summary {
+      allow get: if isCommitteeStaff() || isApprovedMember();
+      allow create: if isVerifiedUser()
+        && isValidBuildingSummary(incoming())
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff();
+      allow update: if isVerifiedUser()
+        && isValidBuildingSummary(incoming())
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'totalFlats', 'ownerOccupiedCount', 'rentedCount', 'emptyCount',
+          'currentMonth', 'totalBilled', 'totalCollected', 'unpaidFlatsCount',
+          'totalArrears', 'totalExpenses', 'bankBalance', 'cashBalance', 'updatedAt'
+        ]);
+    }
+
+    match /building/directory {
+      allow get: if isCommitteeStaff() || isApprovedMember();
+      allow create: if isVerifiedUser()
+        && isValidBuildingDirectory(incoming())
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff();
+      allow update: if isVerifiedUser()
+        && isValidBuildingDirectory(incoming())
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedAt']);
+    }
+
+    match /building/noticeBoard {
+      allow get: if isCommitteeStaff() || isApprovedMember();
+      allow create: if isVerifiedUser()
+        && isValidNoticeBoard(incoming())
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff();
+      allow update: if isVerifiedUser()
+        && isValidNoticeBoard(incoming())
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedAt']);
+    }
+
+    match /building/routing {
+      allow get: if isVerifiedUser();
+      allow create: if isVerifiedUser()
+        && isValidBuildingRouting(incoming())
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff();
+      allow update: if isVerifiedUser()
+        && isValidBuildingRouting(incoming())
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids', 'updatedAt']);
+    }
+
+    // 2. Committee Role Assignments: /admins/{uid} (App Owner sole control)
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isCommitteeStaff());
+      allow list: if isAppOwner();
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidAdminRecord(incoming(), uid)
+        && incoming().createdAt == request.time
+        && isAppOwner();
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidAdminRecord(incoming(), uid)
+        && incoming().createdAt == existing().createdAt
+        && incoming().uid == existing().uid
+        && isAppOwner()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'name', 'role', 'designation']);
+      allow delete: if isVerifiedUser() && isValidId(uid) && isAppOwner();
+    }
+
+    // 3. Approved Building Members: /members/{uid}
+    match /members/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isCommitteeStaff());
+      allow list: if isCommitteeMemberInResource();
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidBuildingMember(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && canApprove();
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidBuildingMember(incoming(), uid)
+        && incoming().createdAt == existing().createdAt
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && canApprove()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'flatId', 'memberType', 'status', 'committeeUids', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(uid) && isAppOwner();
+    }
+
+    // 4. Private Building Access Requests: /accessRequests/{uid}
+    match /accessRequests/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isCommitteeStaff());
+      allow list: if isCommitteeMemberInResource();
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidAccessRequest(incoming(), uid)
+        && incoming().email == request.auth.token.email
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidAccessRequest(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (canApprove() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'committeeUids', 'updatedAt']))
+          || (
+            request.auth.uid == uid
+            && existing().status == 'rejected'
+            && incoming().status == 'pending'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'requestedFlatId', 'memberType', 'phone', 'note', 'status', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(uid) && canApprove();
+    }
+
+    // 5. All 56 Flats Directory: /flats/{flatId}
+    // Residents can view ONLY their own flat (read-only) and CANNOT edit any existing flat record directly.
+    match /flats/{flatId} {
+      allow get: if isSignedIn() && isValidFlatId(flatId) && (
+        isCommitteeStaff() || (isApprovedMember() && existing().residentUid == request.auth.uid)
+      );
+      allow list: if isCommitteeMemberInResource()
+        || (isVerifiedUser() && existing().residentUid == request.auth.uid);
+      allow create: if isVerifiedUser()
+        && isValidFlatId(flatId)
+        && isValidFlat(incoming(), flatId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff();
+      allow update: if isVerifiedUser()
+        && isValidFlatId(flatId)
+        && isValidFlat(incoming(), flatId)
+        && incoming().flatNumber == existing().flatNumber
+        && incoming().wing == existing().wing
+        && incoming().floor == existing().floor
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'bhkType', 'areaSqFt', 'occupancyStatus', 'ownerName', 'tenantName',
+          'parkingSlot', 'vehicleNumbers', 'monthlyMaintenance', 'residentUid',
+          'committeeUids', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isLegacyOrValidFlatId(flatId) && isAppOwner();
+
+      // Pillar 6: PII Isolated Private Contact & Lease Subcollection
+      // Strictly committee-only so personal phone numbers, emails, rent, and IDs stay hidden from regular residents.
+      match /private/{docId} {
+        allow get: if isSignedIn()
+          && isValidFlatId(flatId)
+          && docId == 'contacts'
+          && isCommitteeStaff();
+        allow create: if isVerifiedUser()
+          && isValidFlatId(flatId)
+          && docId == 'contacts'
+          && isValidFlatPrivateContacts(incoming(), flatId)
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/flats/$(flatId))
+          && isCommitteeStaff();
+        allow update: if isVerifiedUser()
+          && isValidFlatId(flatId)
+          && docId == 'contacts'
+          && isValidFlatPrivateContacts(incoming(), flatId)
+          && incoming().flatId == existing().flatId
+          && incoming().updatedAt == request.time
+          && isCommitteeStaff()
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'ownerPhone', 'ownerEmail', 'tenantPhone', 'leaseStart', 'leaseEnd',
+            'policeVerified', 'monthlyRent', 'emptySince', 'emptyKeyHolder',
+            'emptyKeyPhone', 'notes', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedUser() && isLegacyOrValidFlatId(flatId) && docId == 'contacts' && isAppOwner();
+      }
+    }
+
+    // 6. Monthly Maintenance Bills: /maintenanceBills/{billId}
+    match /maintenanceBills/{billId} {
+      allow get: if isSignedIn() && isValidId(billId) && (
+        isCommitteeStaff() || (isApprovedMember() && existing().residentUid == request.auth.uid)
+      );
+      allow list: if isCommitteeMemberInResource()
+        || (isVerifiedUser() && existing().residentUid == request.auth.uid);
+      allow create: if isVerifiedUser()
+        && isValidId(billId)
+        && isValidMaintenanceBill(incoming(), billId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/flats/$(incoming().flatId))
+        && isCommitteeStaff();
+      allow update: if isVerifiedUser()
+        && isValidId(billId)
+        && isValidMaintenanceBill(incoming(), billId)
+        && incoming().billId == existing().billId
+        && incoming().flatId == existing().flatId
+        && incoming().billingMonth == existing().billingMonth
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: App Owner, Secretary, Treasurer can verify resident UTRs, update all bill fields, or sync committeeUids
+          (
+            canApprove()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ownerName', 'occupancyStatus', 'baseAmount', 'sinkingFund', 'nonOccupancyCharge',
+              'lateFee', 'totalAmount', 'amountPaid', 'status', 'dueDate', 'paymentMode',
+              'paymentRef', 'receiptNo', 'paidDate', 'residentUid', 'committeeUids', 'updatedAt'
+            ])
+          )
+          ||
+          // Tier 2: Accountant can record direct payments/adjustments on non-pending_verification bills
+          (
+            isCommitteeStaff()
+            && existing().status != 'pending_verification'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ownerName', 'occupancyStatus', 'baseAmount', 'sinkingFund', 'nonOccupancyCharge',
+              'lateFee', 'totalAmount', 'amountPaid', 'status', 'dueDate', 'paymentMode',
+              'paymentRef', 'receiptNo', 'paidDate', 'updatedAt'
+            ])
+          )
+          ||
+          // Tier 3: Approved flat resident submits NEW payment proof ONLY when unpaid/partial (cannot edit paid or already-submitted UTRs!)
+          (
+            isApprovedMember()
+            && existing().residentUid == request.auth.uid
+            && existing().status in ['unpaid', 'partial']
+            && incoming().status == 'pending_verification'
+            && incoming().paymentMode in ['UPI', 'Bank Transfer', 'Cheque']
+            && incoming().paymentRef.size() >= 4
+            && incoming().diff(existing()).affectedKeys().hasOnly(['paymentMode', 'paymentRef', 'status', 'updatedAt'])
+          )
+        );
+      // Only App Owner can delete arbitrary bills (e.g. reset); Secretary/Treasurer can only purge settled 'paid' archived bills
+      allow delete: if isVerifiedUser() && isValidId(billId) && (
+        isAppOwner() || (canApprove() && existing().status == 'paid')
+      );
+    }
+
+    // 7. Society Expenses & Cash/Bank Fund Ledger: /expenses/{expenseId}
+    match /expenses/{expenseId} {
+      allow get: if isSignedIn() && isValidId(expenseId) && isCommitteeStaff();
+      allow list: if isCommitteeMemberInResource();
+      allow create: if isVerifiedUser()
+        && isValidId(expenseId)
+        && isValidExpense(incoming(), expenseId)
+        && incoming().recordedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff();
+      allow update: if isVerifiedUser()
+        && isValidId(expenseId)
+        && isValidExpense(incoming(), expenseId)
+        && incoming().expenseId == existing().expenseId
+        && incoming().recordedByUid == existing().recordedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'date', 'billingMonth', 'category', 'title', 'vendorName',
+          'amount', 'paymentMode', 'voucherRef', 'notes', 'committeeUids', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(expenseId) && canApprove();
+    }
+
+    // 8. Official Building Notices: /notices/{noticeId}
+    match /notices/{noticeId} {
+      allow get: if isSignedIn() && isValidId(noticeId) && (isCommitteeStaff() || isApprovedMember());
+      allow list: if isCommitteeMemberInResource();
+      allow create: if isVerifiedUser()
+        && isValidId(noticeId)
+        && isValidNotice(incoming())
+        && incoming().authorUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff();
+      allow update: if isVerifiedUser()
+        && isValidId(noticeId)
+        && isValidNotice(incoming())
+        && incoming().authorUid == existing().authorUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isCommitteeStaff()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'category', 'pinned', 'committeeUids', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(noticeId) && isCommitteeStaff();
+    }
+
+    // 9. Resident Facility Complaints / Helpdesk: /complaints/{complaintId}
+    // Resident submissions start as 'pending_approval' and residents CANNOT edit any existing complaint.
+    match /complaints/{complaintId} {
+      allow get: if isSignedIn() && isValidId(complaintId) && (
+        isCommitteeStaff() || (isApprovedMember() && existing().residentUid == request.auth.uid)
+      );
+      allow list: if isCommitteeMemberInResource()
+        || (isVerifiedUser() && existing().residentUid == request.auth.uid);
+      allow create: if isVerifiedUser()
+        && isValidId(complaintId)
+        && isValidComplaint(incoming())
+        && incoming().residentUid == request.auth.uid
+        && incoming().adminRemarks == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/flats/$(incoming().flatId))
+        && (
+          (isCommitteeStaff() && incoming().status == 'open')
+          || (
+            isApprovedMember()
+            && incoming().status == 'pending_approval'
+            && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.flatId == incoming().flatId
+          )
+        );
+      allow update: if isVerifiedUser()
+        && isValidId(complaintId)
+        && isValidComplaint(incoming())
+        && incoming().flatId == existing().flatId
+        && incoming().residentUid == existing().residentUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: App Owner, Secretary, Treasurer can approve/reject pending_approval or update any ticket
+          (
+            canApprove()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminRemarks', 'committeeUids', 'updatedAt'])
+          )
+          ||
+          // Tier 2: Accountant can update already-approved tickets (cannot approve pending_approval)
+          (
+            isCommitteeStaff()
+            && existing().status in ['open', 'in_progress']
+            && incoming().status in ['open', 'in_progress', 'resolved']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminRemarks', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(complaintId) && canApprove();
+    }
+
+    // 10. Resident Flat/Record Change Requests: /changeRequests/{requestId}
+    // Residents can ONLY create new requests (status == 'pending_approval'); zero edit/delete by residents.
+    match /changeRequests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (
+        isCommitteeStaff() || (isApprovedMember() && existing().residentUid == request.auth.uid)
+      );
+      allow list: if isCommitteeMemberInResource()
+        || (isVerifiedUser() && existing().residentUid == request.auth.uid);
+      allow create: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidChangeRequest(incoming(), requestId)
+        && incoming().residentUid == request.auth.uid
+        && incoming().status == 'pending_approval'
+        && incoming().reviewedByUid == ''
+        && incoming().reviewedByName == ''
+        && incoming().reviewNote == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/flats/$(incoming().flatId))
+        && isApprovedMember()
+        && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.flatId == incoming().flatId;
+      allow update: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidChangeRequest(incoming(), requestId)
+        && incoming().requestId == existing().requestId
+        && incoming().flatId == existing().flatId
+        && incoming().residentUid == existing().residentUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: App Owner can sync committeeUids or override terminal state if needed
+          (
+            isAppOwner()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'reviewNote', 'committeeUids', 'updatedAt'])
+          )
+          ||
+          // Tier 2: Secretary / Treasurer approves or rejects pending_approval requests (Terminal state locked!)
+          (
+            canApprove()
+            && existing().status == 'pending_approval'
+            && incoming().status in ['approved', 'rejected']
+            && incoming().reviewedByUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'reviewNote', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(requestId) && isAppOwner();
+    }
+
+    // 11. Society Archive Audit Log: /archives/{archiveId}
+    match /archives/{archiveId} {
+      allow get: if isSignedIn() && isValidId(archiveId) && isCommitteeStaff();
+      allow list: if isCommitteeMemberInResource();
+      allow create: if isVerifiedUser()
+        && isValidId(archiveId)
+        && isValidArchiveRecord(incoming(), archiveId)
+        && incoming().archivedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && (
+          (incoming().purged == false && isCommitteeStaff())
+          || (incoming().purged == true && canApprove())
+        );
+      allow update: if isVerifiedUser()
+        && isValidId(archiveId)
+        && isValidArchiveRecord(incoming(), archiveId)
+        && incoming().archiveId == existing().archiveId
+        && incoming().archivedByUid == existing().archivedByUid
+        && incoming().createdAt == existing().createdAt
+        && isAppOwner()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids']);
+      allow delete: if isVerifiedUser() && isValidId(archiveId) && isAppOwner();
+    }
+  }
+}

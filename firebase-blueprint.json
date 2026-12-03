@@ -1,0 +1,538 @@
+{
+  "entities": {
+    "BuildingConfig": {
+      "title": "Building Configuration",
+      "description": "Private configuration, Maharashtra CHS billing rates, opening fund balances, and UPI/bank settings for Sai Mansarovar Co-operative Housing Society.",
+      "type": "object",
+      "properties": {
+        "buildingName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "address": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "registrationNo": { "type": "string", "maxLength": 60 },
+        "totalFlats": { "type": "number" },
+        "defaultMaintenanceAmount": { "type": "number" },
+        "sinkingFundAmount": { "type": "number" },
+        "applyNonOccupancyCharge": { "type": "boolean" },
+        "nonOccupancyPercent": { "type": "number" },
+        "openingBankBalance": { "type": "number" },
+        "openingCashBalance": { "type": "number" },
+        "upiId": { "type": "string", "maxLength": 100 },
+        "bankName": { "type": "string", "maxLength": 100 },
+        "accountNumber": { "type": "string", "maxLength": 40 },
+        "ifscCode": { "type": "string", "maxLength": 20 },
+        "secretaryName": { "type": "string", "maxLength": 80 },
+        "initialized": { "type": "boolean" },
+        "committeeUids": { "type": "array", "description": "Up to 10 managing committee and accounting staff user UIDs" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "buildingName",
+        "address",
+        "registrationNo",
+        "totalFlats",
+        "defaultMaintenanceAmount",
+        "sinkingFundAmount",
+        "applyNonOccupancyCharge",
+        "nonOccupancyPercent",
+        "openingBankBalance",
+        "openingCashBalance",
+        "upiId",
+        "bankName",
+        "accountNumber",
+        "ifscCode",
+        "secretaryName",
+        "initialized",
+        "committeeUids",
+        "updatedAt"
+      ]
+    },
+    "BuildingSummary": {
+      "title": "Building Summary",
+      "description": "Non-PII aggregate occupancy, monthly collection, arrears, and society fund statistics readable by approved members.",
+      "type": "object",
+      "properties": {
+        "totalFlats": { "type": "number" },
+        "ownerOccupiedCount": { "type": "number" },
+        "rentedCount": { "type": "number" },
+        "emptyCount": { "type": "number" },
+        "currentMonth": { "type": "string", "pattern": "^\\d{4}-\\d{2}$" },
+        "totalBilled": { "type": "number" },
+        "totalCollected": { "type": "number" },
+        "unpaidFlatsCount": { "type": "number" },
+        "totalArrears": { "type": "number" },
+        "totalExpenses": { "type": "number" },
+        "bankBalance": { "type": "number" },
+        "cashBalance": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "totalFlats",
+        "ownerOccupiedCount",
+        "rentedCount",
+        "emptyCount",
+        "currentMonth",
+        "totalBilled",
+        "totalCollected",
+        "unpaidFlatsCount",
+        "totalArrears",
+        "totalExpenses",
+        "bankBalance",
+        "cashBalance",
+        "updatedAt"
+      ]
+    },
+    "BuildingDirectory": {
+      "title": "Shared Building Directory",
+      "description": "Non-PII snapshot of all 56 flats (A1-101 to A2-704) readable by approved building members without exposing phone numbers, emails, or personal ID numbers.",
+      "type": "object",
+      "properties": {
+        "items": { "type": "array", "description": "Up to 56 non-PII flat summary objects" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["items", "updatedAt"]
+    },
+    "NoticeBoard": {
+      "title": "Notice Board Snapshot",
+      "description": "Bounded list of up to 25 active building notices readable by approved building members.",
+      "type": "object",
+      "properties": {
+        "items": { "type": "array", "description": "Up to 25 notice summary objects" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["items", "updatedAt"]
+    },
+    "BuildingRouting": {
+      "title": "Access Request Committee Routing",
+      "description": "Non-PII list of opaque committee UIDs so signed-in residents submitting an access request can route it to the Secretary, Treasurer, and App Owner.",
+      "type": "object",
+      "properties": {
+        "committeeUids": { "type": "array", "description": "Up to 10 opaque committee UIDs" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["committeeUids", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "Committee Role Record",
+      "description": "Authorized society office bearer (Secretary, Treasurer, or Accountant) assigned by the App Owner.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["secretary", "treasurer", "accountant"] },
+        "designation": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "name", "role", "designation", "createdAt"]
+    },
+    "BuildingMember": {
+      "title": "Approved Building Member",
+      "description": "Verified owner or tenant of a specific flat within Sai Mansarovar CHS.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "flatId": { "type": "string", "pattern": "^A[12]-[1-7]0[1-4]$" },
+        "memberType": { "type": "string", "enum": ["owner", "tenant", "committee"] },
+        "status": { "type": "string", "enum": ["approved", "revoked"] },
+        "committeeUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "name", "flatId", "memberType", "status", "committeeUids", "createdAt", "updatedAt"]
+    },
+    "AccessRequest": {
+      "title": "Building Access Request",
+      "description": "Verification request submitted by a signed-in resident requesting access to Sai Mansarovar CHS.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "requestedFlatId": { "type": "string", "pattern": "^A[12]-[1-7]0[1-4]$" },
+        "memberType": { "type": "string", "enum": ["owner", "tenant"] },
+        "phone": { "type": "string", "minLength": 7, "maxLength": 20 },
+        "note": { "type": "string", "maxLength": 240 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "committeeUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "name", "requestedFlatId", "memberType", "phone", "note", "status", "committeeUids", "createdAt", "updatedAt"]
+    },
+    "Flat": {
+      "title": "Residential Flat",
+      "description": "Directory and occupancy record for one of the 56 building flats across Wing A1 (A1-101..A1-704) and Wing A2 (A2-101..A2-704). Residents have read-only access to their own flat and submit change requests for updates.",
+      "type": "object",
+      "properties": {
+        "flatNumber": { "type": "string", "pattern": "^A[12]-[1-7]0[1-4]$" },
+        "wing": { "type": "string", "enum": ["A1", "A2"] },
+        "floor": { "type": "number" },
+        "bhkType": { "type": "string", "enum": ["1 BHK", "2 BHK"] },
+        "areaSqFt": { "type": "number" },
+        "occupancyStatus": { "type": "string", "enum": ["owner_occupied", "rented", "empty"] },
+        "ownerName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "tenantName": { "type": "string", "maxLength": 80 },
+        "parkingSlot": { "type": "string", "maxLength": 20 },
+        "vehicleNumbers": { "type": "array", "description": "Up to 4 vehicle registration numbers" },
+        "monthlyMaintenance": { "type": "number" },
+        "residentUid": { "type": "string", "maxLength": 128 },
+        "committeeUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "flatNumber",
+        "wing",
+        "floor",
+        "bhkType",
+        "areaSqFt",
+        "occupancyStatus",
+        "ownerName",
+        "tenantName",
+        "parkingSlot",
+        "vehicleNumbers",
+        "monthlyMaintenance",
+        "residentUid",
+        "committeeUids",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FlatPrivateContacts": {
+      "title": "Flat Private Contact and Lease Information",
+      "description": "Isolated PII subcollection storing owner phone/email, tenant lease terms, and vacant flat key-holder info. Strictly restricted to committee staff and the flat's own linked resident (read-only).",
+      "type": "object",
+      "properties": {
+        "flatId": { "type": "string", "pattern": "^A[12]-[1-7]0[1-4]$" },
+        "ownerPhone": { "type": "string", "maxLength": 20 },
+        "ownerEmail": { "type": "string", "maxLength": 120 },
+        "tenantPhone": { "type": "string", "maxLength": 20 },
+        "leaseStart": { "type": "string", "maxLength": 20 },
+        "leaseEnd": { "type": "string", "maxLength": 20 },
+        "policeVerified": { "type": "boolean" },
+        "monthlyRent": { "type": "number" },
+        "emptySince": { "type": "string", "maxLength": 20 },
+        "emptyKeyHolder": { "type": "string", "maxLength": 80 },
+        "emptyKeyPhone": { "type": "string", "maxLength": 20 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "flatId",
+        "ownerPhone",
+        "ownerEmail",
+        "tenantPhone",
+        "leaseStart",
+        "leaseEnd",
+        "policeVerified",
+        "monthlyRent",
+        "emptySince",
+        "emptyKeyHolder",
+        "emptyKeyPhone",
+        "notes",
+        "updatedAt"
+      ]
+    },
+    "MaintenanceBill": {
+      "title": "Monthly Maintenance Bill",
+      "description": "Maharashtra CHS maintenance invoice and payment receipt record for a flat in a specific billing month.",
+      "type": "object",
+      "properties": {
+        "billId": { "type": "string", "minLength": 5, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "flatId": { "type": "string", "pattern": "^A[12]-[1-7]0[1-4]$" },
+        "billingMonth": { "type": "string", "pattern": "^\\d{4}-\\d{2}$" },
+        "ownerName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "occupancyStatus": { "type": "string", "enum": ["owner_occupied", "rented", "empty"] },
+        "baseAmount": { "type": "number" },
+        "sinkingFund": { "type": "number" },
+        "nonOccupancyCharge": { "type": "number" },
+        "lateFee": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "amountPaid": { "type": "number" },
+        "status": { "type": "string", "enum": ["unpaid", "pending_verification", "partial", "paid"] },
+        "dueDate": { "type": "string", "maxLength": 20 },
+        "paymentMode": { "type": "string", "enum": ["", "UPI", "Bank Transfer", "Cash", "Cheque"] },
+        "paymentRef": { "type": "string", "maxLength": 80 },
+        "receiptNo": { "type": "string", "maxLength": 40 },
+        "paidDate": { "type": "string", "maxLength": 20 },
+        "residentUid": { "type": "string", "maxLength": 128 },
+        "committeeUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "billId",
+        "flatId",
+        "billingMonth",
+        "ownerName",
+        "occupancyStatus",
+        "baseAmount",
+        "sinkingFund",
+        "nonOccupancyCharge",
+        "lateFee",
+        "totalAmount",
+        "amountPaid",
+        "status",
+        "dueDate",
+        "paymentMode",
+        "paymentRef",
+        "receiptNo",
+        "paidDate",
+        "residentUid",
+        "committeeUids",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SocietyExpense": {
+      "title": "Society Expense Entry",
+      "description": "Committee-recorded building operating expense paid via society bank account or petty cash.",
+      "type": "object",
+      "properties": {
+        "expenseId": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "date": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "billingMonth": { "type": "string", "pattern": "^\\d{4}-\\d{2}$" },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Security & Watchman",
+            "Common Electricity",
+            "Water & Tanker",
+            "Lift AMC",
+            "Housekeeping",
+            "Repairs & Maintenance",
+            "Office & Admin",
+            "Other"
+          ]
+        },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "vendorName": { "type": "string", "maxLength": 80 },
+        "amount": { "type": "number" },
+        "paymentMode": { "type": "string", "enum": ["Bank", "Cash"] },
+        "voucherRef": { "type": "string", "maxLength": 80 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "recordedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recordedByName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "expenseId",
+        "date",
+        "billingMonth",
+        "category",
+        "title",
+        "vendorName",
+        "amount",
+        "paymentMode",
+        "voucherRef",
+        "notes",
+        "recordedByUid",
+        "recordedByName",
+        "committeeUids",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Notice": {
+      "title": "Building Notice",
+      "description": "Official announcement published by the building committee.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "category": { "type": "string", "enum": ["General", "Maintenance", "Water & Power", "Meeting", "Urgent"] },
+        "pinned": { "type": "boolean" },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "body", "category", "pinned", "authorUid", "authorName", "committeeUids", "createdAt", "updatedAt"]
+    },
+    "Complaint": {
+      "title": "Maintenance Complaint",
+      "description": "Building maintenance or facility helpdesk ticket. Resident submissions start as pending_approval and require Secretary/Treasurer approval before becoming open.",
+      "type": "object",
+      "properties": {
+        "flatId": { "type": "string", "pattern": "^A[12]-[1-7]0[1-4]$" },
+        "residentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "residentName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "category": { "type": "string", "enum": ["Plumbing", "Electrical", "Lift", "Security", "Housekeeping", "Parking", "Other"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["pending_approval", "open", "in_progress", "resolved", "rejected"] },
+        "adminRemarks": { "type": "string", "maxLength": 500 },
+        "committeeUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "flatId",
+        "residentUid",
+        "residentName",
+        "category",
+        "title",
+        "description",
+        "status",
+        "adminRemarks",
+        "committeeUids",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChangeRequest": {
+      "title": "Resident Change Request",
+      "description": "Approval-gated new submission created by a resident to propose updates to their own flat details (vehicles, contact info, or records). Requires Secretary/Treasurer approval before reflecting.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "flatId": { "type": "string", "pattern": "^A[12]-[1-7]0[1-4]$" },
+        "residentUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "residentName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "requestType": { "type": "string", "enum": ["vehicle_update", "contact_update", "general_record"] },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "proposedVehicleNumbers": { "type": "array", "description": "Up to 4 proposed vehicle numbers" },
+        "details": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "status": { "type": "string", "enum": ["pending_approval", "approved", "rejected"] },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 80 },
+        "reviewNote": { "type": "string", "maxLength": 300 },
+        "committeeUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "requestId",
+        "flatId",
+        "residentUid",
+        "residentName",
+        "requestType",
+        "summary",
+        "proposedVehicleNumbers",
+        "details",
+        "status",
+        "reviewedByUid",
+        "reviewedByName",
+        "reviewNote",
+        "committeeUids",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ArchiveRecord": {
+      "title": "Society Archive Record",
+      "description": "Compact audit summary stored when committee archives older settled bills and expenses to keep Firestore usage low while preserving opening bank and cash balances.",
+      "type": "object",
+      "properties": {
+        "archiveId": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "cutoffMonth": { "type": "string", "pattern": "^\\d{4}-\\d{2}$" },
+        "billsCount": { "type": "number" },
+        "expensesCount": { "type": "number" },
+        "totalBilled": { "type": "number" },
+        "totalCollected": { "type": "number" },
+        "bankCollections": { "type": "number" },
+        "cashCollections": { "type": "number" },
+        "bankExpenses": { "type": "number" },
+        "cashExpenses": { "type": "number" },
+        "netDeltaBank": { "type": "number" },
+        "netDeltaCash": { "type": "number" },
+        "purged": { "type": "boolean" },
+        "archivedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "archivedByName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "archiveId",
+        "label",
+        "cutoffMonth",
+        "billsCount",
+        "expensesCount",
+        "totalBilled",
+        "totalCollected",
+        "bankCollections",
+        "cashCollections",
+        "bankExpenses",
+        "cashExpenses",
+        "netDeltaBank",
+        "netDeltaCash",
+        "purged",
+        "archivedByUid",
+        "archivedByName",
+        "committeeUids",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/building/config": {
+      "schema": { "$ref": "#/entities/BuildingConfig" },
+      "description": "Single private configuration document for Sai Mansarovar Co-operative Housing Society."
+    },
+    "/building/summary": {
+      "schema": { "$ref": "#/entities/BuildingSummary" },
+      "description": "Aggregate occupancy, monthly billing, arrears, and cash/bank fund summary."
+    },
+    "/building/directory": {
+      "schema": { "$ref": "#/entities/BuildingDirectory" },
+      "description": "Shared non-PII 56-flat directory readable by approved building members."
+    },
+    "/building/noticeBoard": {
+      "schema": { "$ref": "#/entities/NoticeBoard" },
+      "description": "Latest building notices snapshot for approved residents."
+    },
+    "/building/routing": {
+      "schema": { "$ref": "#/entities/BuildingRouting" },
+      "description": "Non-PII opaque committee UIDs for routing newly submitted access requests to Secretary and Treasurer."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Committee office bearers (Secretary, Treasurer, Accountant) managed solely by the App Owner."
+    },
+    "/members/{uid}": {
+      "schema": { "$ref": "#/entities/BuildingMember" },
+      "description": "Approved building residents mapped to their flat."
+    },
+    "/accessRequests/{uid}": {
+      "schema": { "$ref": "#/entities/AccessRequest" },
+      "description": "Pending and reviewed private building access requests."
+    },
+    "/flats/{flatId}": {
+      "schema": { "$ref": "#/entities/Flat" },
+      "description": "Directory of all 56 flats (Wing A1: A1-101..A1-704, Wing A2: A2-101..A2-704)."
+    },
+    "/flats/{flatId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/FlatPrivateContacts" },
+      "description": "Isolated PII subcollection for flat owner/tenant contact and lease records."
+    },
+    "/maintenanceBills/{billId}": {
+      "schema": { "$ref": "#/entities/MaintenanceBill" },
+      "description": "Monthly maintenance bills and payment receipts per flat."
+    },
+    "/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/SocietyExpense" },
+      "description": "Committee-managed society operating expenses for Cash & Bank balance ledger."
+    },
+    "/notices/{noticeId}": {
+      "schema": { "$ref": "#/entities/Notice" },
+      "description": "Official building committee announcements."
+    },
+    "/complaints/{complaintId}": {
+      "schema": { "$ref": "#/entities/Complaint" },
+      "description": "Resident facility complaints and resolution log (resident submissions require Secretary/Treasurer approval)."
+    },
+    "/changeRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/ChangeRequest" },
+      "description": "Resident-submitted flat/vehicle/contact change requests awaiting Secretary/Treasurer approval."
+    },
+    "/archives/{archiveId}": {
+      "schema": { "$ref": "#/entities/ArchiveRecord" },
+      "description": "Audit log of archived older society financial periods and opening-balance carryovers."
+    }
+  }
+}

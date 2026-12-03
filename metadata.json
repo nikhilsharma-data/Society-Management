@@ -1,0 +1,6 @@
+{
+  "name": "Banyan Terraces — 56-Flat Society App",
+  "description": "Private building management Android app for our 56-flat residential society covering maintenance bills, payments, owners, rented flats, empty flats, and notices.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
