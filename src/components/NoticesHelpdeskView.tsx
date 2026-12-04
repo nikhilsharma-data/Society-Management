@@ -26,6 +26,7 @@ import {
 interface NoticesHelpdeskViewProps {
   isAdmin: boolean;
   canApprove: boolean;
+  canApproveGovernance?: boolean;
   userUid: string;
   userName: string;
   memberFlatId: string | null;
@@ -38,6 +39,7 @@ interface NoticesHelpdeskViewProps {
 export const NoticesHelpdeskView: React.FC<NoticesHelpdeskViewProps> = ({
   isAdmin,
   canApprove,
+  canApproveGovernance,
   userUid,
   userName,
   memberFlatId,
@@ -46,6 +48,7 @@ export const NoticesHelpdeskView: React.FC<NoticesHelpdeskViewProps> = ({
   complaints,
   committeeUids,
 }) => {
+  const allowDeleteNotice = canApproveGovernance ?? canApprove;
   const { lang, t } = useLanguage();
   const [subTab, setSubTab] = useState<'notices' | 'complaints'>('notices');
 
@@ -329,14 +332,16 @@ export const NoticesHelpdeskView: React.FC<NoticesHelpdeskViewProps> = ({
                         >
                           <Pin className="w-4 h-4" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => deleteBuildingNotice(notice.id, noticesAdmin)}
-                          aria-label="Delete notice"
-                          className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-red-700 hover:bg-red-50 cursor-pointer"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {allowDeleteNotice && (
+                          <button
+                            type="button"
+                            onClick={() => deleteBuildingNotice(notice.id, noticesAdmin)}
+                            aria-label="Delete notice"
+                            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-red-700 hover:bg-red-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </div>
                     <p className="text-sm text-slate-600 leading-relaxed whitespace-pre-line">

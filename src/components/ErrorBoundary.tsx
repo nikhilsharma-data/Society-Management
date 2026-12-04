@@ -17,16 +17,22 @@ export class ErrorBoundary extends Component<Props, State> {
   };
 
   public static getDerivedStateFromError(error: Error): State {
-    let friendly = error.message || 'An unexpected error occurred.';
+    let friendly = 'An unexpected error occurred. Please reload the app.';
     try {
       const parsed = JSON.parse(error.message);
       if (parsed && typeof parsed.error === 'string') {
         friendly = parsed.error.includes('Missing or insufficient permissions')
-          ? 'Access denied for this building resource. Please verify your building membership or committee permissions.'
-          : parsed.error;
+          ? 'Access denied for this society resource. Please verify your membership or committee permissions.'
+          : 'A data access error occurred. Please reload and try again.';
       }
     } catch {
-      // Keep original message
+      const raw = error.message || '';
+      if (raw.includes('Missing or insufficient permissions')) {
+        friendly =
+          'Access denied for this society resource. Please verify your membership or committee permissions.';
+      } else if (raw.length > 0 && raw.length <= 160 && !raw.includes('@') && !raw.includes('{')) {
+        friendly = raw;
+      }
     }
     return { hasError: true, errorMessage: friendly };
   }

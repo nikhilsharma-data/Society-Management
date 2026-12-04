@@ -5,6 +5,7 @@ import {
   ClipboardCheck,
   DatabaseBackup,
   Download,
+  History,
   Lock,
   RefreshCw,
   Save,
@@ -24,18 +25,24 @@ import {
   type AccessRequest,
   type AdminRecord,
   type ArchiveRecord,
+  type AuditLogEntry,
   type BuildingConfig,
   type BuildingMember,
   type BuildingSummary,
   type ChangeRequest,
+  type ChargeSchedule,
   type CommitteeRole,
   type Complaint,
   type Flat,
+  type JournalEntry,
   type MaintenanceBill,
   type Notice,
+  type PaymentReceipt,
   type SocietyExpense,
+  type SocietyPayment,
   type StaffRole,
 } from '../types/society';
+import { ALLOW_DEV_DESTRUCTIVE_RESET } from '../lib/seedData';
 import {
   approveBuildingAccessRequest,
   archiveOlderSocietyRecords,
@@ -69,6 +76,11 @@ interface BuildingSettingsViewProps {
   flats: Flat[];
   bills: MaintenanceBill[];
   expenses: SocietyExpense[];
+  payments?: SocietyPayment[];
+  receipts?: PaymentReceipt[];
+  journalEntries?: JournalEntry[];
+  chargeSchedules?: ChargeSchedule[];
+  auditLogs?: AuditLogEntry[];
   notices: Notice[];
   complaints: Complaint[];
   currentMonth: string;
@@ -95,6 +107,11 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
   flats,
   bills,
   expenses,
+  payments = [],
+  receipts = [],
+  journalEntries = [],
+  chargeSchedules = [],
+  auditLogs = [],
   notices,
   complaints,
   currentMonth,
@@ -113,10 +130,15 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
   const [address, setAddress] = useState(getDisplaySocietyAddress(config?.address));
   const [registrationNo, setRegistrationNo] = useState(config?.registrationNo || '');
   const [secretaryName, setSecretaryName] = useState(config?.secretaryName || '');
+  const [treasurerName, setTreasurerName] = useState(config?.treasurerName || '');
+  const [publicPaymentInstructions, setPublicPaymentInstructions] = useState(
+    config?.publicPaymentInstructions || ''
+  );
   const [defaultMaintenanceAmount, setDefaultMaintenanceAmount] = useState(
     config?.defaultMaintenanceAmount ?? 2200
   );
   const [sinkingFundAmount, setSinkingFundAmount] = useState(config?.sinkingFundAmount ?? 500);
+  const [repairFundAmount, setRepairFundAmount] = useState(config?.repairFundAmount ?? 0);
   const [applyNonOccupancyCharge, setApplyNonOccupancyCharge] = useState(
     config?.applyNonOccupancyCharge ?? false
   );
@@ -149,12 +171,11 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [busyChangeReqId, setBusyChangeReqId] = useState<string | null>(null);
 
-  // Archive & Backup Center state
+  // Archive & Backup Center state (Non-Destructive Snapshot Only)
   const [backupBusy, setBackupBusy] = useState(false);
   const [cutoffMonth, setCutoffMonth] = useState(currentMonth);
-  const [archiveLabel, setArchiveLabel] = useState(`Before ${currentMonth}`);
+  const [archiveLabel, setArchiveLabel] = useState(`Snapshot before ${currentMonth}`);
   const [archiveBusy, setArchiveBusy] = useState(false);
-  const [confirmPurge, setConfirmPurge] = useState(false);
   const [archiveFeedback, setArchiveFeedback] = useState<string | null>(null);
 
   useEffect(() => {
@@ -163,8 +184,11 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
     setAddress(getDisplaySocietyAddress(config.address));
     setRegistrationNo(config.registrationNo);
     setSecretaryName(config.secretaryName);
+    setTreasurerName(config.treasurerName || '');
+    setPublicPaymentInstructions(config.publicPaymentInstructions || '');
     setDefaultMaintenanceAmount(config.defaultMaintenanceAmount ?? 2200);
     setSinkingFundAmount(config.sinkingFundAmount ?? 500);
+    setRepairFundAmount(config.repairFundAmount ?? 0);
     setApplyNonOccupancyCharge(Boolean(config.applyNonOccupancyCharge));
     setNonOccupancyPercent(config.nonOccupancyPercent ?? 10);
     setOpeningBankBalance(config.openingBankBalance ?? 0);
@@ -197,8 +221,17 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
     [archives]
   );
 
+  const sortedAuditLogs = useMemo(
+    () =>
+      [...auditLogs]
+        .sort((a, b) => (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0))
+        .slice(0, 25),
+    [auditLogs]
+  );
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canApprove) return;
     setSaving(true);
     setSaved(false);
     try {
@@ -210,22 +243,30 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
           totalFlats: 56,
           defaultMaintenanceAmount,
           sinkingFundAmount,
+          repairFundAmount,
           applyNonOccupancyCharge,
           nonOccupancyPercent,
           openingBankBalance,
           openingCashBalance,
           upiId,
+          upiPayeeName: buildingName,
+          publicPaymentInstructions,
+          allowBankTransferDisplay: false,
           bankName,
           accountNumber,
           ifscCode,
           secretaryName,
+          treasurerName,
           initialized: config?.initialized ?? true,
           committeeUids: config?.committeeUids ?? committeeUids,
         },
         flats,
         bills,
         expenses,
-        currentMonth
+        currentMonth,
+        { uid: currentUserUid, name: currentUserName, role: staffRole },
+        payments,
+        journalEntries
       );
       setSaved(true);
       setTimeout(() => setSaved(false), 2500);
@@ -239,7 +280,12 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
     setBusyUid(req.uid);
     try {
       const flatBills = bills.filter((b) => b.flatId === req.requestedFlatId);
-      await approveBuildingAccessRequest(req, committeeUids, flatBills);
+      const targetFlat = flats.find((f) => f.flatNumber === req.requestedFlatId) || null;
+      await approveBuildingAccessRequest(req, committeeUids, flatBills, targetFlat, {
+        uid: currentUserUid,
+        name: currentUserName,
+        role: staffRole,
+      });
     } finally {
       setBusyUid(null);
     }
@@ -260,7 +306,12 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
     setBusyUid(member.uid);
     try {
       const flatBills = bills.filter((b) => b.flatId === member.flatId);
-      await revokeMemberAccess(member, flatBills);
+      const targetFlat = flats.find((f) => f.flatNumber === member.flatId) || null;
+      await revokeMemberAccess(member, flatBills, targetFlat, {
+        uid: currentUserUid,
+        name: currentUserName,
+        role: staffRole,
+      });
     } finally {
       setBusyUid(null);
     }
@@ -293,7 +344,13 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
           accessRequests,
           changeRequests,
           archives,
-        }
+          payments,
+          receipts,
+          journalEntries,
+          chargeSchedules,
+          auditLogs,
+        },
+        currentUserName
       );
       setSelectedMemberUid('');
     } finally {
@@ -305,17 +362,28 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
     if (!isAppOwner) return;
     setRoleBusy(true);
     try {
-      await revokeCommitteeRole(targetUid, currentUserUid, admins, {
-        flats,
-        bills,
-        expenses,
-        notices,
-        complaints,
-        members,
-        accessRequests,
-        changeRequests,
-        archives,
-      });
+      await revokeCommitteeRole(
+        targetUid,
+        currentUserUid,
+        admins,
+        {
+          flats,
+          bills,
+          expenses,
+          notices,
+          complaints,
+          members,
+          accessRequests,
+          changeRequests,
+          archives,
+          payments,
+          receipts,
+          journalEntries,
+          chargeSchedules,
+          auditLogs,
+        },
+        currentUserName
+      );
     } finally {
       setRoleBusy(false);
     }
@@ -353,7 +421,12 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
         summary,
         flats,
         bills,
+        payments,
+        receipts,
         expenses,
+        journalEntries,
+        chargeSchedules,
+        auditLogs,
         notices,
         complaints,
         members,
@@ -367,28 +440,24 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
     }
   };
 
-  const handleRunArchive = async (purgeFromDatabase: boolean) => {
-    if (!config) return;
-    if (purgeFromDatabase && !canApprove) return;
+  const handleRunNonDestructiveSnapshot = async () => {
     setArchiveBusy(true);
     setArchiveFeedback(null);
     try {
       await archiveOlderSocietyRecords({
         cutoffMonth,
-        label: archiveLabel.trim() || `Before ${cutoffMonth}`,
-        purgeFromDatabase,
+        label: archiveLabel.trim() || `Snapshot before ${cutoffMonth}`,
         actorUid: currentUserUid,
         actorName: currentUserName,
+        actorRole: staffRole || 'committee',
         committeeUids,
-        config,
-        allFlats: flats,
         allBills: bills,
         allExpenses: expenses,
-        currentMonth,
       });
-      setConfirmPurge(false);
-      setArchiveFeedback(t('archiveSuccessMsg'));
-      setTimeout(() => setArchiveFeedback(null), 4000);
+      setArchiveFeedback(
+        'Non-destructive period snapshot saved & exported. All historical financial records remain intact.'
+      );
+      setTimeout(() => setArchiveFeedback(null), 5000);
     } finally {
       setArchiveBusy(false);
     }
@@ -769,8 +838,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
                   onChange={(e) => {
                     const next = e.target.value;
                     setCutoffMonth(next);
-                    setArchiveLabel(`Before ${next}`);
-                    setConfirmPurge(false);
+                    setArchiveLabel(`Snapshot before ${next}`);
                   }}
                   className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 text-sm font-mono text-slate-900"
                 />
@@ -787,6 +855,12 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm text-slate-900"
                 />
               </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+              <strong>Non-Destructive Audit Snapshot:</strong> Exporting a period snapshot downloads
+              JSON & CSV files and records an immutable summary in Firestore without deleting any
+              historical bills, expenses, receipts, or ledger journals.
             </div>
 
             {/* Live Archive Preview Metrics */}
@@ -811,7 +885,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
                 </p>
               </div>
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/70">
-                <p className="text-slate-500">{t('rolloverImpactLabel')}</p>
+                <p className="text-slate-500">Period Net Flow</p>
                 <p className="mt-1 font-mono text-xs font-bold text-slate-900 tabular-nums">
                   {t('bankLabel')} {archivePreview.netDeltaBank >= 0 ? '+' : ''}
                   {formatINR(archivePreview.netDeltaBank)} · {t('cashLabel')}{' '}
@@ -832,55 +906,19 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
               </p>
             )}
 
-            {!confirmPurge ? (
-              <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  disabled={archiveBusy || !hasEligibleArchiveRecords}
-                  onClick={() => handleRunArchive(false)}
-                  className="inline-flex items-center gap-1.5 min-h-[42px] px-4 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>{archiveBusy ? t('archivingBusyBtn') : t('downloadArchiveOnlyBtn')}</span>
-                </button>
-
-                {canApprove ? (
-                  <button
-                    type="button"
-                    disabled={archiveBusy || !hasEligibleArchiveRecords}
-                    onClick={() => setConfirmPurge(true)}
-                    className="inline-flex items-center gap-1.5 min-h-[42px] px-4 rounded-xl bg-[#0F4C45] text-white text-xs font-semibold hover:bg-[#0A3732] disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                    <span>{t('archiveAndPurgeBtn')}</span>
-                  </button>
-                ) : (
-                  <span className="text-xs text-amber-800">{t('approverOnlyHint')}</span>
-                )}
-              </div>
-            ) : (
-              <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 space-y-3">
-                <p className="text-xs text-amber-950 leading-relaxed">{t('confirmPurgeWarning')}</p>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={archiveBusy}
-                    onClick={() => setConfirmPurge(false)}
-                    className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-700 cursor-pointer"
-                  >
-                    {t('cancelBtn')}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={archiveBusy}
-                    onClick={() => handleRunArchive(true)}
-                    className="min-h-[40px] px-4 rounded-xl bg-red-700 text-white text-xs font-semibold hover:bg-red-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
-                  >
-                    {archiveBusy ? t('archivingBusyBtn') : t('confirmPurgeBtn')}
-                  </button>
-                </div>
-              </div>
-            )}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={archiveBusy || !hasEligibleArchiveRecords}
+                onClick={handleRunNonDestructiveSnapshot}
+                className="inline-flex items-center gap-1.5 min-h-[42px] px-4 rounded-xl bg-[#0F4C45] text-white text-xs font-semibold hover:bg-[#0A3732] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>
+                  {archiveBusy ? t('archivingBusyBtn') : 'Save & Download Period Snapshot'}
+                </span>
+              </button>
+            </div>
           </div>
 
           {/* 3. Past Archives Audit Log */}
@@ -925,16 +963,21 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
         </div>
       )}
 
-      {/* Building Configuration, Maharashtra CHS Rates, Opening Ledger & Bank Details */}
+      {/* Building Configuration (Split Public Profile + Committee-Only Private Bank & Rates) */}
       <form
         onSubmit={handleSaveSettings}
         className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-5"
       >
-        <div>
-          <h2 className="font-display text-base font-bold text-slate-900">
-            {t('societyRatesTitle')}
-          </h2>
-          <p className="text-xs text-slate-500 mt-0.5">{t('societyRatesSub')}</p>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="font-display text-base font-bold text-slate-900">
+              {t('societyRatesTitle')}
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">{t('societyRatesSub')}</p>
+          </div>
+          {isAdmin && !canApprove && (
+            <span className="text-xs text-amber-800">{t('approverOnlyHint')}</span>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -945,7 +988,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
             <input
               type="text"
               required
-              disabled={!isAdmin}
+              disabled={!canApprove}
               maxLength={80}
               value={buildingName}
               onChange={(e) => setBuildingName(e.target.value)}
@@ -959,7 +1002,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
             <input
               type="text"
               required
-              disabled={!isAdmin}
+              disabled={!canApprove}
               maxLength={200}
               value={address}
               onChange={(e) => setAddress(e.target.value)}
@@ -972,7 +1015,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
             </label>
             <input
               type="text"
-              disabled={!isAdmin}
+              disabled={!canApprove}
               maxLength={60}
               value={registrationNo}
               onChange={(e) => setRegistrationNo(e.target.value)}
@@ -981,87 +1024,148 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
-              {t('secretaryField')}
+              {t('officialUpiLabel')}
             </label>
             <input
               type="text"
-              disabled={!isAdmin}
-              maxLength={80}
-              value={secretaryName}
-              onChange={(e) => setSecretaryName(e.target.value)}
+              disabled={!canApprove}
+              maxLength={100}
+              value={upiId}
+              onChange={(e) => setUpiId(e.target.value)}
+              className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 disabled:bg-slate-50"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Public Resident Payment Instructions
+            </label>
+            <input
+              type="text"
+              disabled={!canApprove}
+              maxLength={400}
+              value={publicPaymentInstructions}
+              onChange={(e) => setPublicPaymentInstructions(e.target.value)}
+              placeholder="e.g., Pay via UPI and enter the 12-digit UTR reference in My Bills."
               className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm text-slate-900 disabled:bg-slate-50"
             />
           </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              {t('equalMaintField')}
-            </label>
-            <input
-              type="number"
-              disabled={!isAdmin}
-              min={0}
-              max={100000}
-              value={defaultMaintenanceAmount}
-              onChange={(e) => setDefaultMaintenanceAmount(Number(e.target.value) || 0)}
-              className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tabular-nums text-slate-900 disabled:bg-slate-50"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              {t('sinkingFundLabel')}
-            </label>
-            <input
-              type="number"
-              disabled={!isAdmin}
-              min={0}
-              max={50000}
-              value={sinkingFundAmount}
-              onChange={(e) => setSinkingFundAmount(Number(e.target.value) || 0)}
-              className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tabular-nums text-slate-900 disabled:bg-slate-50"
-            />
-          </div>
-
-          <div className="sm:col-span-2 p-4 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer">
-              <input
-                type="checkbox"
-                disabled={!isAdmin}
-                checked={applyNonOccupancyCharge}
-                onChange={(e) => setApplyNonOccupancyCharge(e.target.checked)}
-                className="w-4 h-4 mt-0.5 accent-[#0F4C45]"
-              />
-              <span>{t('applyNocLabel')}</span>
-            </label>
-            <div className="flex items-center gap-2 shrink-0">
-              <label className="text-xs text-slate-600">{t('nocRateLabel')}:</label>
-              <input
-                type="number"
-                disabled={!isAdmin || !applyNonOccupancyCharge}
-                min={0}
-                max={10}
-                value={nonOccupancyPercent}
-                onChange={(e) =>
-                  setNonOccupancyPercent(Math.max(0, Math.min(10, Number(e.target.value) || 0)))
-                }
-                className="w-20 min-h-[40px] px-2.5 rounded-xl border border-slate-200 bg-white text-sm font-mono tabular-nums text-slate-900 disabled:bg-slate-100"
-              />
-            </div>
-          </div>
-
+          {/* Private Committee-Only Operational, Rate, Opening Ledger & Bank Configuration */}
           {isAdmin && (
             <>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t('secretaryField')}
+                </label>
+                <input
+                  type="text"
+                  disabled={!canApprove}
+                  maxLength={80}
+                  value={secretaryName}
+                  onChange={(e) => setSecretaryName(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm text-slate-900 disabled:bg-slate-50"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Treasurer Name
+                </label>
+                <input
+                  type="text"
+                  disabled={!canApprove}
+                  maxLength={80}
+                  value={treasurerName}
+                  onChange={(e) => setTreasurerName(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm text-slate-900 disabled:bg-slate-50"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t('equalMaintField')}
+                </label>
+                <input
+                  type="number"
+                  disabled={!canApprove}
+                  min={0}
+                  max={100000}
+                  value={defaultMaintenanceAmount}
+                  onChange={(e) => setDefaultMaintenanceAmount(Number(e.target.value) || 0)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tabular-nums text-slate-900 disabled:bg-slate-50"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t('sinkingFundLabel')}
+                </label>
+                <input
+                  type="number"
+                  disabled={!canApprove}
+                  min={0}
+                  max={50000}
+                  value={sinkingFundAmount}
+                  onChange={(e) => setSinkingFundAmount(Number(e.target.value) || 0)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tabular-nums text-slate-900 disabled:bg-slate-50"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Repair & Maintenance Fund (INR)
+                </label>
+                <input
+                  type="number"
+                  disabled={!canApprove}
+                  min={0}
+                  max={50000}
+                  value={repairFundAmount}
+                  onChange={(e) => setRepairFundAmount(Number(e.target.value) || 0)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tabular-nums text-slate-900 disabled:bg-slate-50"
+                />
+              </div>
+
+              <div className="sm:col-span-2 p-4 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!canApprove}
+                    checked={applyNonOccupancyCharge}
+                    onChange={(e) => setApplyNonOccupancyCharge(e.target.checked)}
+                    className="w-4 h-4 mt-0.5 accent-[#0F4C45]"
+                  />
+                  <span>
+                    {t('applyNocLabel')} (Rented non-exempt flats only; never empty flats)
+                  </span>
+                </label>
+                <div className="flex items-center gap-2 shrink-0">
+                  <label className="text-xs text-slate-600">{t('nocRateLabel')}:</label>
+                  <input
+                    type="number"
+                    disabled={!canApprove || !applyNonOccupancyCharge}
+                    min={0}
+                    max={10}
+                    value={nonOccupancyPercent}
+                    onChange={(e) =>
+                      setNonOccupancyPercent(
+                        Math.max(0, Math.min(10, Number(e.target.value) || 0))
+                      )
+                    }
+                    className="w-20 min-h-[40px] px-2.5 rounded-xl border border-slate-200 bg-white text-sm font-mono tabular-nums text-slate-900 disabled:bg-slate-100"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   {t('openingBankField')}
                 </label>
                 <input
                   type="number"
+                  disabled={!canApprove}
                   min={-10000000}
                   max={100000000}
                   value={openingBankBalance}
                   onChange={(e) => setOpeningBankBalance(Number(e.target.value) || 0)}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tabular-nums text-slate-900"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tabular-nums text-slate-900 disabled:bg-slate-50"
                 />
               </div>
               <div>
@@ -1070,71 +1174,59 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
                 </label>
                 <input
                   type="number"
+                  disabled={!canApprove}
                   min={-1000000}
                   max={10000000}
                   value={openingCashBalance}
                   onChange={(e) => setOpeningCashBalance(Number(e.target.value) || 0)}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tabular-nums text-slate-900"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tabular-nums text-slate-900 disabled:bg-slate-50"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t('bankNameField')} (Committee-Only)
+                </label>
+                <input
+                  type="text"
+                  disabled={!canApprove}
+                  maxLength={100}
+                  value={bankName}
+                  onChange={(e) => setBankName(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm text-slate-900 disabled:bg-slate-50"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t('accountNoField')} (Committee-Only)
+                </label>
+                <input
+                  type="text"
+                  disabled={!canApprove}
+                  maxLength={40}
+                  value={accountNumber}
+                  onChange={(e) => setAccountNumber(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 disabled:bg-slate-50"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t('ifscField')} (Committee-Only)
+                </label>
+                <input
+                  type="text"
+                  disabled={!canApprove}
+                  maxLength={20}
+                  value={ifscCode}
+                  onChange={(e) => setIfscCode(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono uppercase text-slate-900 disabled:bg-slate-50"
                 />
               </div>
             </>
           )}
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              {t('officialUpiLabel')}
-            </label>
-            <input
-              type="text"
-              disabled={!isAdmin}
-              maxLength={100}
-              value={upiId}
-              onChange={(e) => setUpiId(e.target.value)}
-              className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 disabled:bg-slate-50"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              {t('bankNameField')}
-            </label>
-            <input
-              type="text"
-              disabled={!isAdmin}
-              maxLength={100}
-              value={bankName}
-              onChange={(e) => setBankName(e.target.value)}
-              className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm text-slate-900 disabled:bg-slate-50"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              {t('accountNoField')}
-            </label>
-            <input
-              type="text"
-              disabled={!isAdmin}
-              maxLength={40}
-              value={accountNumber}
-              onChange={(e) => setAccountNumber(e.target.value)}
-              className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 disabled:bg-slate-50"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              {t('ifscField')}
-            </label>
-            <input
-              type="text"
-              disabled={!isAdmin}
-              maxLength={20}
-              value={ifscCode}
-              onChange={(e) => setIfscCode(e.target.value)}
-              className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono uppercase text-slate-900 disabled:bg-slate-50"
-            />
-          </div>
         </div>
 
-        {isAdmin && (
+        {canApprove && (
           <div className="pt-2 flex items-center justify-between gap-4">
             {saved ? (
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
@@ -1156,114 +1248,163 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
         )}
       </form>
 
-      {/* App Owner Only: Permanently Clear Dummy Data & Start Fresh (56 Clean Blank Flats) */}
-      {isAppOwner && (
-        <div className="bg-white border border-red-200 rounded-2xl p-5 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <h3 className="font-display text-sm font-bold text-slate-900">
-                {t('clearFreshTitle')}
-              </h3>
-              <p className="text-xs text-slate-500 mt-1 leading-relaxed">{t('clearFreshDesc')}</p>
-            </div>
-
-            {!confirmClearFresh && (
-              <button
-                type="button"
-                disabled={initializing}
-                onClick={() => {
-                  setConfirmClearFresh(true);
-                  setClearFreshSuccess(false);
-                }}
-                className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 rounded-xl border border-red-200 bg-red-50 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>{t('clearFreshBtn')}</span>
-              </button>
-            )}
-          </div>
-
-          {clearFreshSuccess && (
-            <p className="text-xs font-medium text-emerald-700 flex items-center gap-1.5">
-              <Check className="w-4 h-4 shrink-0" />
-              <span>{t('clearFreshSuccessMsg')}</span>
+      {/* Immutable Governance & Financial Audit Log (Committee Staff Only) */}
+      {isAdmin && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+          <h2 className="font-display text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2">
+            <History className="w-4 h-4 text-[#0F4C45]" />
+            <span>Immutable Audit Trail ({sortedAuditLogs.length})</span>
+          </h2>
+          {sortedAuditLogs.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              Audit events (role changes, payment verifications, expense approvals, config changes,
+              and snapshots) will be recorded permanently here.
             </p>
+          ) : (
+            <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+              {sortedAuditLogs.map((log) => (
+                <div key={log.logId} className="p-3 bg-white text-xs space-y-0.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900">{log.summary}</span>
+                    <span className="font-mono text-[10px] text-slate-400 shrink-0 uppercase">
+                      {log.eventType}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    {log.actorName} ({log.actorRole}) · {log.targetType}/{log.targetId}
+                  </p>
+                </div>
+              ))}
+            </div>
           )}
+        </div>
+      )}
 
-          {confirmClearFresh && (
-            <div className="p-4 rounded-xl bg-red-50 border border-red-200 space-y-3">
-              <p className="text-xs text-red-900 leading-relaxed">{t('clearFreshWarning')}</p>
-              <div className="flex flex-wrap items-center gap-2">
+      {/* Production Data Protection Notice vs. Dev-Only Destructive Reset Tools */}
+      {isAppOwner && !ALLOW_DEV_DESTRUCTIVE_RESET && (
+        <div className="bg-white border border-emerald-200 rounded-2xl p-5 flex items-start gap-3">
+          <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+          <div>
+            <h3 className="font-display text-sm font-bold text-slate-900">
+              Production Data Protection Active
+            </h3>
+            <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+              Destructive database wipe, clear-all-data, and purge controls are disabled in
+              production builds to protect society financial records and audit history.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {isAppOwner && ALLOW_DEV_DESTRUCTIVE_RESET && (
+        <>
+          <div className="bg-white border border-red-200 rounded-2xl p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h3 className="font-display text-sm font-bold text-slate-900">
+                  {t('clearFreshTitle')} (Dev Only)
+                </h3>
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  {t('clearFreshDesc')}
+                </p>
+              </div>
+
+              {!confirmClearFresh && (
                 <button
                   type="button"
                   disabled={initializing}
-                  onClick={() => setConfirmClearFresh(false)}
-                  className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-700 cursor-pointer"
+                  onClick={() => {
+                    setConfirmClearFresh(true);
+                    setClearFreshSuccess(false);
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 rounded-xl border border-red-200 bg-red-50 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{t('clearFreshBtn')}</span>
+                </button>
+              )}
+            </div>
+
+            {clearFreshSuccess && (
+              <p className="text-xs font-medium text-emerald-700 flex items-center gap-1.5">
+                <Check className="w-4 h-4 shrink-0" />
+                <span>{t('clearFreshSuccessMsg')}</span>
+              </p>
+            )}
+
+            {confirmClearFresh && (
+              <div className="p-4 rounded-xl bg-red-50 border border-red-200 space-y-3">
+                <p className="text-xs text-red-900 leading-relaxed">{t('clearFreshWarning')}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={initializing}
+                    onClick={() => setConfirmClearFresh(false)}
+                    className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-700 cursor-pointer"
+                  >
+                    {t('cancelBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={initializing}
+                    onClick={async () => {
+                      await onClearDummyDataStartFresh();
+                      setConfirmClearFresh(false);
+                      setClearFreshSuccess(true);
+                      setTimeout(() => setClearFreshSuccess(false), 5000);
+                    }}
+                    className="min-h-[40px] px-4 rounded-xl bg-red-700 text-white text-xs font-semibold hover:bg-red-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                  >
+                    {initializing ? t('clearingFreshBtn') : t('confirmClearFreshBtn')}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h3 className="font-display text-sm font-bold text-slate-900">
+                {t('resetSampleTitle')} (Dev Only)
+              </h3>
+              <p className="text-xs text-slate-500 mt-1">{t('resetSampleDesc')}</p>
+            </div>
+
+            {!confirmReset ? (
+              <button
+                type="button"
+                onClick={() => setConfirmReset(true)}
+                className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>{t('reinitBtn')}</span>
+              </button>
+            ) : (
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmReset(false)}
+                  className="min-h-[40px] px-3 rounded-xl border border-slate-200 text-xs font-medium text-slate-600 cursor-pointer"
                 >
                   {t('cancelBtn')}
                 </button>
                 <button
                   type="button"
                   disabled={initializing}
-                  onClick={async () => {
-                    await onClearDummyDataStartFresh();
-                    setConfirmClearFresh(false);
-                    setClearFreshSuccess(true);
-                    setTimeout(() => setClearFreshSuccess(false), 5000);
+                  onClick={() => {
+                    setConfirmReset(false);
+                    onResetToSaiMansarovar();
                   }}
                   className="min-h-[40px] px-4 rounded-xl bg-red-700 text-white text-xs font-semibold hover:bg-red-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
                 >
-                  {initializing ? t('clearingFreshBtn') : t('confirmClearFreshBtn')}
+                  {initializing ? t('rebuildingBtn') : t('confirmWipeBtn')}
                 </button>
               </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Safe Inline-Confirmed Reset / Re-Initialize Tool (APP OWNER ONLY) */}
-      {isAppOwner && (
-        <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <h3 className="font-display text-sm font-bold text-slate-900">
-              {t('resetSampleTitle')}
-            </h3>
-            <p className="text-xs text-slate-500 mt-1">{t('resetSampleDesc')}</p>
+            )}
           </div>
-
-          {!confirmReset ? (
-            <button
-              type="button"
-              onClick={() => setConfirmReset(true)}
-              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>{t('reinitBtn')}</span>
-            </button>
-          ) : (
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setConfirmReset(false)}
-                className="min-h-[40px] px-3 rounded-xl border border-slate-200 text-xs font-medium text-slate-600 cursor-pointer"
-              >
-                {t('cancelBtn')}
-              </button>
-              <button
-                type="button"
-                disabled={initializing}
-                onClick={() => {
-                  setConfirmReset(false);
-                  onResetToSaiMansarovar();
-                }}
-                className="min-h-[40px] px-4 rounded-xl bg-red-700 text-white text-xs font-semibold hover:bg-red-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
-              >
-                {initializing ? t('rebuildingBtn') : t('confirmWipeBtn')}
-              </button>
-            </div>
-          )}
-        </div>
+        </>
       )}
     </div>
   );
 };
+

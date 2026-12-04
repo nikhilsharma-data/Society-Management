@@ -44,23 +44,33 @@ import {
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
   DEFAULT_SOCIETY_SHORT,
+  canApproveFinanceRole,
+  canApproveGovernanceRole,
   getCurrentBillingMonth,
+  mergeBuildingConfigs,
   type AccessRequest,
   type AdminRecord,
   type ArchiveRecord,
+  type AuditLogEntry,
   type BuildingConfig,
   type BuildingDirectory,
   type BuildingMember,
+  type BuildingPrivateConfig,
+  type BuildingPublicConfig,
   type BuildingSummary,
   type ChangeRequest,
+  type ChargeSchedule,
   type Complaint,
   type Flat,
   type FlatArrearsSummary,
+  type JournalEntry,
   type MaintenanceBill,
   type Notice,
   type NoticeBoard,
   type NoticeBoardItem,
+  type PaymentReceipt,
   type SocietyExpense,
+  type SocietyPayment,
   type StaffRole,
 } from './types/society';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -97,14 +107,21 @@ function SocietyAppInner() {
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  // Live Firestore Data
-  const [config, setConfig] = useState<BuildingConfig | null>(null);
+  // Live Firestore Data (Public vs Private Config Strictly Separated)
+  const [publicConfig, setPublicConfig] = useState<BuildingPublicConfig | null>(null);
+  const [privateConfig, setPrivateConfig] = useState<BuildingPrivateConfig | null>(null);
+  const [legacyConfig, setLegacyConfig] = useState<BuildingConfig | null>(null);
   const [summary, setSummary] = useState<BuildingSummary | null>(null);
   const [noticeBoard, setNoticeBoard] = useState<NoticeBoard | null>(null);
   const [directory, setDirectory] = useState<BuildingDirectory | null>(null);
   const [flats, setFlats] = useState<Flat[]>([]);
   const [bills, setBills] = useState<MaintenanceBill[]>([]);
+  const [payments, setPayments] = useState<SocietyPayment[]>([]);
+  const [receipts, setReceipts] = useState<PaymentReceipt[]>([]);
   const [expenses, setExpenses] = useState<SocietyExpense[]>([]);
+  const [journalEntries, setJournalEntries] = useState<JournalEntry[]>([]);
+  const [chargeSchedules, setChargeSchedules] = useState<ChargeSchedule[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [noticesAdmin, setNoticesAdmin] = useState<Notice[]>([]);
   const [complaints, setComplaints] = useState<Complaint[]>([]);
   const [members, setMembers] = useState<BuildingMember[]>([]);
@@ -112,6 +129,7 @@ function SocietyAppInner() {
   const [admins, setAdmins] = useState<AdminRecord[]>([]);
   const [changeRequests, setChangeRequests] = useState<ChangeRequest[]>([]);
   const [archives, setArchives] = useState<ArchiveRecord[]>([]);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   // Navigation & Modal State
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
@@ -120,6 +138,7 @@ function SocietyAppInner() {
   const [selectedFlatId, setSelectedFlatId] = useState<string | null>(null);
   const [paymentBillId, setPaymentBillId] = useState<string | null>(null);
   const [receiptBillId, setReceiptBillId] = useState<string | null>(null);
+  const [selectedReceiptRecord, setSelectedReceiptRecord] = useState<PaymentReceipt | null>(null);
   const [whatsAppPayload, setWhatsAppPayload] = useState<WhatsAppSharePayload | null>(null);
   const [initializing, setInitializing] = useState(false);
 
@@ -215,13 +234,20 @@ function SocietyAppInner() {
   // 2. Role-Scoped Live Firestore Subscriptions
   useEffect(() => {
     if (!user || (role !== 'admin' && role !== 'member')) {
-      setConfig(null);
+      setPublicConfig(null);
+      setPrivateConfig(null);
+      setLegacyConfig(null);
       setSummary(null);
       setNoticeBoard(null);
       setDirectory(null);
       setFlats([]);
       setBills([]);
+      setPayments([]);
+      setReceipts([]);
       setExpenses([]);
+      setJournalEntries([]);
+      setChargeSchedules([]);
+      setAuditLogs([]);
       setNoticesAdmin([]);
       setComplaints([]);
       setMembers([]);
@@ -233,20 +259,27 @@ function SocietyAppInner() {
     }
 
     const unsubs: Unsubscribe[] = [];
+    const markSynced = () => setLastSyncedAt(new Date().toISOString());
 
-    // Building singletons (readable by admin and approved society residents)
+    // Public building singletons (readable by admin and approved residents — zero private bank A/C/IFSC)
     unsubs.push(
       onSnapshot(
-        doc(db, 'building', 'config'),
-        (snap) => setConfig(snap.exists() ? (snap.data() as BuildingConfig) : null),
-        (err) => handleFirestoreError(err, OperationType.GET, 'building/config')
+        doc(db, 'building', 'publicConfig'),
+        (snap) => {
+          setPublicConfig(snap.exists() ? (snap.data() as BuildingPublicConfig) : null);
+          markSynced();
+        },
+        (err) => handleFirestoreError(err, OperationType.GET, 'building/publicConfig')
       )
     );
 
     unsubs.push(
       onSnapshot(
         doc(db, 'building', 'summary'),
-        (snap) => setSummary(snap.exists() ? (snap.data() as BuildingSummary) : null),
+        (snap) => {
+          setSummary(snap.exists() ? (snap.data() as BuildingSummary) : null);
+          markSynced();
+        },
         (err) => handleFirestoreError(err, OperationType.GET, 'building/summary')
       )
     );
@@ -268,6 +301,22 @@ function SocietyAppInner() {
     );
 
     if (role === 'admin') {
+      // Private & legacy config strictly Committee-Only
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'building', 'privateConfig'),
+          (snap) => setPrivateConfig(snap.exists() ? (snap.data() as BuildingPrivateConfig) : null),
+          (err) => handleFirestoreError(err, OperationType.GET, 'building/privateConfig')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'building', 'config'),
+          (snap) => setLegacyConfig(snap.exists() ? (snap.data() as BuildingConfig) : null),
+          (err) => handleFirestoreError(err, OperationType.GET, 'building/config')
+        )
+      );
+
       const makeAdminQuery = (colName: string): Query =>
         isBootstrappedAdmin
           ? collection(db, colName)
@@ -280,6 +329,7 @@ function SocietyAppInner() {
             const list = snap.docs.map((d) => d.data() as Flat);
             list.sort((a, b) => a.flatNumber.localeCompare(b.flatNumber));
             setFlats(list);
+            markSynced();
           },
           (err) => handleFirestoreError(err, OperationType.LIST, 'flats')
         )
@@ -288,8 +338,30 @@ function SocietyAppInner() {
       unsubs.push(
         onSnapshot(
           makeAdminQuery('maintenanceBills'),
-          (snap) => setBills(snap.docs.map((d) => d.data() as MaintenanceBill)),
+          (snap) => {
+            setBills(snap.docs.map((d) => d.data() as MaintenanceBill));
+            markSynced();
+          },
           (err) => handleFirestoreError(err, OperationType.LIST, 'maintenanceBills')
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          makeAdminQuery('payments'),
+          (snap) => {
+            setPayments(snap.docs.map((d) => d.data() as SocietyPayment));
+            markSynced();
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'payments')
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          makeAdminQuery('receipts'),
+          (snap) => setReceipts(snap.docs.map((d) => d.data() as PaymentReceipt)),
+          (err) => handleFirestoreError(err, OperationType.LIST, 'receipts')
         )
       );
 
@@ -298,6 +370,30 @@ function SocietyAppInner() {
           makeAdminQuery('expenses'),
           (snap) => setExpenses(snap.docs.map((d) => d.data() as SocietyExpense)),
           (err) => handleFirestoreError(err, OperationType.LIST, 'expenses')
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          makeAdminQuery('journalEntries'),
+          (snap) => setJournalEntries(snap.docs.map((d) => d.data() as JournalEntry)),
+          (err) => handleFirestoreError(err, OperationType.LIST, 'journalEntries')
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          makeAdminQuery('chargeSchedules'),
+          (snap) => setChargeSchedules(snap.docs.map((d) => d.data() as ChargeSchedule)),
+          (err) => handleFirestoreError(err, OperationType.LIST, 'chargeSchedules')
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          makeAdminQuery('auditLogs'),
+          (snap) => setAuditLogs(snap.docs.map((d) => d.data() as AuditLogEntry)),
+          (err) => handleFirestoreError(err, OperationType.LIST, 'auditLogs')
         )
       );
 
@@ -367,20 +463,72 @@ function SocietyAppInner() {
         setAdmins([]);
       }
     } else {
-      // Approved Resident: strictly scoped to their own linked flat, bills, complaints, and change requests
+      // Approved Resident: strictly scoped to their own linked flat(s), bills, payments, receipts, complaints & requests
+      // Dual-query merges legacy residentUid and multi-resident residentUids[] seamlessly.
+      const flatMap = new Map<string, Flat>();
+      const flushFlats = () => setFlats(Array.from(flatMap.values()));
+
       unsubs.push(
         onSnapshot(
           query(collection(db, 'flats'), where('residentUid', '==', user.uid)),
-          (snap) => setFlats(snap.docs.map((d) => d.data() as Flat)),
+          (snap) => {
+            snap.docs.forEach((d) => flatMap.set(d.id, d.data() as Flat));
+            flushFlats();
+          },
           (err) => handleFirestoreError(err, OperationType.LIST, 'flats')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'flats'), where('residentUids', 'array-contains', user.uid)),
+          (snap) => {
+            snap.docs.forEach((d) => flatMap.set(d.id, d.data() as Flat));
+            flushFlats();
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'flats')
+        )
+      );
+
+      const billMap = new Map<string, MaintenanceBill>();
+      const flushBills = () => setBills(Array.from(billMap.values()));
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'maintenanceBills'), where('residentUid', '==', user.uid)),
+          (snap) => {
+            snap.docs.forEach((d) => billMap.set(d.id, d.data() as MaintenanceBill));
+            flushBills();
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'maintenanceBills')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(
+            collection(db, 'maintenanceBills'),
+            where('residentUids', 'array-contains', user.uid)
+          ),
+          (snap) => {
+            snap.docs.forEach((d) => billMap.set(d.id, d.data() as MaintenanceBill));
+            flushBills();
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'maintenanceBills')
         )
       );
 
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'maintenanceBills'), where('residentUid', '==', user.uid)),
-          (snap) => setBills(snap.docs.map((d) => d.data() as MaintenanceBill)),
-          (err) => handleFirestoreError(err, OperationType.LIST, 'maintenanceBills')
+          query(collection(db, 'payments'), where('residentUids', 'array-contains', user.uid)),
+          (snap) => setPayments(snap.docs.map((d) => d.data() as SocietyPayment)),
+          (err) => handleFirestoreError(err, OperationType.LIST, 'payments')
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'receipts'), where('residentUids', 'array-contains', user.uid)),
+          (snap) => setReceipts(snap.docs.map((d) => d.data() as PaymentReceipt)),
+          (err) => handleFirestoreError(err, OperationType.LIST, 'receipts')
         )
       );
 
@@ -423,11 +571,22 @@ function SocietyAppInner() {
 
   const handleSignOut = async () => {
     await signOut(auth);
+    // Offline & Shared-Device Privacy: clear sensitive session/storage keys while keeping UI language preference
+    try {
+      sessionStorage.clear();
+      const savedLang = localStorage.getItem('society_lang');
+      localStorage.clear();
+      if (savedLang) localStorage.setItem('society_lang', savedLang);
+    } catch {
+      // Ignore storage access errors
+    }
     setActiveTab('dashboard');
     setSelectedFlatId(null);
     setPaymentBillId(null);
     setReceiptBillId(null);
+    setSelectedReceiptRecord(null);
     setWhatsAppPayload(null);
+    setLastSyncedAt(null);
   };
 
   const handleInitialize56Flats = async (buildingName: string) => {
@@ -531,8 +690,13 @@ function SocietyAppInner() {
 
   const isAdmin = role === 'admin';
   const isAppOwner = staffRole === 'owner';
-  const canApprove =
-    staffRole === 'owner' || staffRole === 'secretary' || staffRole === 'treasurer';
+  const canApprove = canApproveFinanceRole(staffRole);
+  const canApproveGovernance = canApproveGovernanceRole(staffRole);
+
+  const config = useMemo(
+    () => mergeBuildingConfigs(publicConfig, privateConfig, legacyConfig, isAdmin),
+    [publicConfig, privateConfig, legacyConfig, isAdmin]
+  );
 
   const committeeUids = useMemo(() => {
     if (config?.committeeUids && config.committeeUids.length > 0) {
@@ -736,6 +900,9 @@ function SocietyAppInner() {
               flats={flats}
               bills={bills}
               expenses={expenses}
+              payments={payments}
+              journalEntries={journalEntries}
+              lastSyncedAt={lastSyncedAt}
               notices={dashboardNotices}
               complaints={complaints}
               pendingRequests={pendingRequests}
@@ -775,10 +942,15 @@ function SocietyAppInner() {
               key={billingSubTab}
               isAdmin={isAdmin}
               canApprove={canApprove}
+              staffRole={staffRole}
               config={config}
               flats={flats}
               bills={bills}
               expenses={expenses}
+              payments={payments}
+              receipts={receipts}
+              journalEntries={journalEntries}
+              chargeSchedules={chargeSchedules}
               currentMonth={currentMonth}
               userUid={user?.uid || ''}
               userName={user?.displayName || 'Managing Committee'}
@@ -786,6 +958,7 @@ function SocietyAppInner() {
               initialSubTab={billingSubTab}
               onOpenPayment={(bill) => setPaymentBillId(bill.billId)}
               onOpenReceipt={(bill) => setReceiptBillId(bill.billId)}
+              onOpenReceiptRecord={(rcpt) => setSelectedReceiptRecord(rcpt)}
               onWhatsAppBillReminder={openWhatsAppBillReminder}
               onWhatsAppArrearsReminder={openWhatsAppArrearsReminder}
               onWhatsAppReceipt={openWhatsAppReceipt}
@@ -796,6 +969,7 @@ function SocietyAppInner() {
             <NoticesHelpdeskView
               isAdmin={isAdmin}
               canApprove={canApprove}
+              canApproveGovernance={canApproveGovernance}
               userUid={user?.uid || ''}
               userName={user?.displayName || 'Society Member'}
               memberFlatId={memberProfile?.flatId || null}
@@ -819,6 +993,11 @@ function SocietyAppInner() {
               flats={flats}
               bills={bills}
               expenses={expenses}
+              payments={payments}
+              receipts={receipts}
+              journalEntries={journalEntries}
+              chargeSchedules={chargeSchedules}
+              auditLogs={auditLogs}
               notices={noticesAdmin}
               complaints={complaints}
               currentMonth={currentMonth}
@@ -875,6 +1054,8 @@ function SocietyAppInner() {
           allFlats={flats}
           allBills={bills}
           allExpenses={expenses}
+          allPayments={payments}
+          allJournals={journalEntries}
           config={config}
           currentMonth={currentMonth}
           isAdmin={isAdmin}
@@ -896,19 +1077,30 @@ function SocietyAppInner() {
           allFlats={flats}
           allBills={bills}
           allExpenses={expenses}
+          allPayments={payments}
+          allReceipts={receipts}
+          allJournals={journalEntries}
           currentMonth={currentMonth}
           isAdmin={isAdmin}
           canApprove={canApprove}
+          staffRole={staffRole}
+          userUid={user?.uid || ''}
+          userName={user?.displayName || 'Member'}
+          committeeUids={committeeUids}
           onClose={() => setPaymentBillId(null)}
         />
       )}
 
-      {receiptBill && (
+      {(receiptBill || selectedReceiptRecord) && (
         <ReceiptModal
           bill={receiptBill}
+          receipt={selectedReceiptRecord}
           config={config}
           onShareWhatsApp={openWhatsAppReceipt}
-          onClose={() => setReceiptBillId(null)}
+          onClose={() => {
+            setReceiptBillId(null);
+            setSelectedReceiptRecord(null);
+          }}
         />
       )}
 
@@ -920,7 +1112,7 @@ function SocietyAppInner() {
         />
       )}
 
-      <OfflineIndicator />
+      <OfflineIndicator lastSyncedAt={lastSyncedAt} />
     </div>
   );
 }

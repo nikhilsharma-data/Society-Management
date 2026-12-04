@@ -21,16 +21,20 @@ import {
   computeFundBalances,
   formatINR,
   getDisplaySocietyAddress,
+  getEffectiveExpenseStatus,
   type AccessRequest,
   type BuildingConfig,
   type BuildingSummary,
   type Complaint,
   type Flat,
   type FlatArrearsSummary,
+  type JournalEntry,
   type MaintenanceBill,
   type NoticeBoardItem,
   type SocietyExpense,
+  type SocietyPayment,
 } from '../types/society';
+import { ALLOW_DEV_DESTRUCTIVE_RESET } from '../lib/seedData';
 import { exportBillsCsv } from '../lib/societyService';
 import { useLanguage } from '../i18n/LanguageContext';
 import { formatMonthLabelLocalized, getNoticeCategoryLabel } from '../i18n/translations';
@@ -46,6 +50,9 @@ interface DashboardViewProps {
   flats: Flat[];
   bills: MaintenanceBill[];
   expenses: SocietyExpense[];
+  payments?: SocietyPayment[];
+  journalEntries?: JournalEntry[];
+  lastSyncedAt?: string | null;
   notices: NoticeBoardItem[];
   complaints: Complaint[];
   pendingRequests: AccessRequest[];
@@ -73,6 +80,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   flats,
   bills,
   expenses,
+  payments = [],
+  journalEntries = [],
+  lastSyncedAt = null,
   notices,
   complaints,
   pendingRequests,
@@ -94,7 +104,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [heroImgFailed, setHeroImgFailed] = useState(false);
 
   const hasLegacyFlats = useMemo(
-    () => isAdmin && flats.length > 0 && flats.some((f) => !FLAT_ID_REGEX.test(f.flatNumber)),
+    () =>
+      ALLOW_DEV_DESTRUCTIVE_RESET &&
+      isAdmin &&
+      flats.length > 0 &&
+      flats.some((f) => !FLAT_ID_REGEX.test(f.flatNumber)),
     [isAdmin, flats]
   );
 
@@ -123,6 +137,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const collectionPct = totalBilled > 0 ? Math.round((totalCollected / totalBilled) * 100) : 0;
 
   const pendingVerifyBills = monthBills.filter((b) => b.status === 'pending_verification');
+  const pendingPaymentsCount =
+    payments.filter(
+      (p) =>
+        p.verificationStatus === 'submitted_unverified' ||
+        p.verificationStatus === 'pending_clearance'
+    ).length + pendingVerifyBills.length;
+  const pendingExpensesCount = expenses.filter(
+    (e) => getEffectiveExpenseStatus(e) === 'submitted'
+  ).length;
   const unpaidCount = isAdmin
     ? monthBills.filter((b) => b.status !== 'paid').length
     : summary?.unpaidFlatsCount ?? 0;
@@ -131,8 +154,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   ).length;
 
   const fundBalances = useMemo(
-    () => computeFundBalances(config, bills, expenses),
-    [config, bills, expenses]
+    () => computeFundBalances(config, bills, expenses, payments, journalEntries),
+    [config, bills, expenses, payments, journalEntries]
   );
 
   // For residents, overall society bank/cash balance comes from non-PII /building/summary
@@ -140,6 +163,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const overallCashBalance = isAdmin ? fundBalances.cashBalance : summary?.cashBalance ?? 0;
   const overallNetFund = overallBankBalance + overallCashBalance;
   const pendingSubmissionsTotal = pendingChangeRequestsCount + pendingComplaintsCount;
+  const formattedSyncTime = lastSyncedAt
+    ? new Date(lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : null;
 
   const allArrears = useMemo(() => computeFlatArrears(bills), [bills]);
   const totalArrears = useMemo(
@@ -458,16 +484,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
       {/* Committee Action Alerts (Approvers: App Owner, Secretary, Treasurer) */}
       {canApprove &&
-        (pendingVerifyBills.length > 0 ||
+        (pendingPaymentsCount > 0 ||
+          pendingExpensesCount > 0 ||
           pendingRequests.length > 0 ||
           pendingSubmissionsTotal > 0) && (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {pendingVerifyBills.length > 0 && (
+            {pendingPaymentsCount > 0 && (
               <div className="bg-white border border-amber-200 rounded-2xl p-5 flex items-center justify-between gap-4">
                 <div>
                   <p className="text-xs font-semibold text-amber-800">{t('utrAwaitingTitle')}</p>
                   <p className="mt-1 text-sm text-slate-700 tabular-nums">
-                    {pendingVerifyBills.length} {t('utrAwaitingDesc')}
+                    {pendingPaymentsCount} {t('utrAwaitingDesc')}
                   </p>
                 </div>
                 <button
@@ -476,6 +503,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   className="min-h-[44px] px-4 rounded-xl bg-amber-700 text-white text-xs font-semibold hover:bg-amber-800 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {t('verifyNowBtn')}
+                </button>
+              </div>
+            )}
+
+            {pendingExpensesCount > 0 && (
+              <div className="bg-white border border-amber-200 rounded-2xl p-5 flex items-center justify-between gap-4">
+                <div>
+                  <p className="text-xs font-semibold text-amber-800">
+                    Expenses Awaiting Approval
+                  </p>
+                  <p className="mt-1 text-sm text-slate-700 tabular-nums">
+                    {pendingExpensesCount} expense voucher(s) pending independent approval
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('billing', 'expenses')}
+                  className="min-h-[44px] px-4 rounded-xl bg-amber-700 text-white text-xs font-semibold hover:bg-amber-800 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {t('reviewBtn')}
                 </button>
               </div>
             )}
@@ -668,7 +715,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
 
             <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
-              <p className="text-xs text-slate-500 leading-relaxed">{t('residentPiiHiddenNote')}</p>
+              <div className="space-y-0.5">
+                <p className="text-xs text-slate-500 leading-relaxed">{t('residentPiiHiddenNote')}</p>
+                {formattedSyncTime && (
+                  <p className="text-[11px] text-slate-400">
+                    Cleared balances last synced at {formattedSyncTime}
+                  </p>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => onNavigate('billing', 'bills')}

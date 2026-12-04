@@ -11,7 +11,7 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 3: Hardened Global Helpers
+    // Hardened Global Helpers & Role Governance (5 Preserved Roles)
     // -------------------------------------------------------------------------
     function incoming() {
       return request.resource.data;
@@ -38,11 +38,6 @@ service cloud.firestore {
       return id is string && id.size() == 6 && id.matches('^A[12]-[1-7]0[1-4]$');
     }
 
-    // Allows App Owner to cleanly delete legacy A/B test flats during migration
-    function isLegacyOrValidFlatId(id) {
-      return id is string && id.size() >= 5 && id.size() <= 6 && id.matches('^(A[12]|[AB])-[1-7]0[1-4]$');
-    }
-
     function isValidMonth(m) {
       return m is string && m.size() == 7 && m.matches('^[0-9]{4}-[0-9]{2}$');
     }
@@ -55,19 +50,23 @@ service cloud.firestore {
       return list is list && list.size() <= 10 && (list.size() == 0 || (list[0] is string && list[0].size() <= 128));
     }
 
-    // App Owner (Super Admin) — full control over roles, resets, and all approvals
+    function isValidResidentUids(list) {
+      return list is list && list.size() <= 6 && (list.size() == 0 || (list[0] is string && list[0].size() <= 128));
+    }
+
+    // Role 1: App Owner (Super Admin) — manages committee roles, still subject to Maker != Checker
     function isAppOwner() {
       return isVerifiedUser() && request.auth.token.email == 'nikhilsharma9653341@gmail.com';
     }
 
-    // Committee Staff (App Owner, Secretary, Treasurer, Accountant) — full operational access
+    // Roles 1–4: Active Committee Staff (live-checked against /admins/{uid} for immediate revocation)
     function isCommitteeStaff() {
       return isAppOwner() || (
         isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
 
-    // Approval Authority (App Owner, Secretary, Treasurer) — approves resident requests, submissions, UTRs, purges
+    // Financial & Operational Approvers: App Owner, Secretary, Treasurer (Accountants excluded)
     function canApprove() {
       return isAppOwner() || (
         isVerifiedUser()
@@ -76,10 +75,28 @@ service cloud.firestore {
       );
     }
 
+    // Governance Approvers: App Owner or Secretary (notice deletion, governance actions)
+    function canApproveGovernance() {
+      return isAppOwner() || (
+        isVerifiedUser()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'secretary'
+      );
+    }
+
+    // Role 5: Approved Resident (owner or tenant)
     function isApprovedMember() {
       return isVerifiedUser()
         && exists(/databases/$(database)/documents/members/$(request.auth.uid))
         && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.status == 'approved';
+    }
+
+    // Multi-resident ownership match on flat/bill/payment/receipt documents
+    function isLinkedResidentOnDoc(docData) {
+      return isVerifiedUser() && (
+        ('residentUid' in docData && docData.residentUid == request.auth.uid)
+        || ('residentUids' in docData && docData.residentUids is list && request.auth.uid in docData.residentUids)
+      );
     }
 
     // Pillar 8 Cost-Optimization: zero get()/exists() in list rules
@@ -92,6 +109,60 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     // Pillar 2: Standalone Validation Blueprints (Anti-Update-Gap)
     // -------------------------------------------------------------------------
+    function isValidBuildingPublicConfig(data) {
+      return data.keys().hasAll([
+        'buildingName', 'address', 'registrationNo', 'totalFlats',
+        'upiId', 'upiPayeeName', 'publicPaymentInstructions',
+        'allowBankTransferDisplay', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'buildingName', 'address', 'registrationNo', 'totalFlats',
+        'upiId', 'upiPayeeName', 'publicPaymentInstructions',
+        'allowBankTransferDisplay', 'updatedAt'
+      ])
+      && isValidString(data.buildingName, 1, 80)
+      && isValidString(data.address, 1, 200)
+      && isValidString(data.registrationNo, 0, 60)
+      && data.totalFlats is number && data.totalFlats == 56
+      && isValidString(data.upiId, 0, 100)
+      && isValidString(data.upiPayeeName, 0, 80)
+      && isValidString(data.publicPaymentInstructions, 0, 400)
+      && data.allowBankTransferDisplay is bool
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidBuildingPrivateConfig(data) {
+      return data.keys().hasAll([
+        'bankName', 'accountNumber', 'ifscCode', 'secretaryName', 'treasurerName',
+        'defaultMaintenanceAmount', 'sinkingFundAmount', 'repairFundAmount',
+        'applyNonOccupancyCharge', 'nonOccupancyPercent',
+        'openingBankBalance', 'openingCashBalance',
+        'initialized', 'committeeUids', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'bankName', 'accountNumber', 'ifscCode', 'secretaryName', 'treasurerName',
+        'defaultMaintenanceAmount', 'sinkingFundAmount', 'repairFundAmount',
+        'applyNonOccupancyCharge', 'nonOccupancyPercent',
+        'openingBankBalance', 'openingCashBalance',
+        'initialized', 'committeeUids', 'updatedAt'
+      ])
+      && isValidString(data.bankName, 0, 100)
+      && isValidString(data.accountNumber, 0, 40)
+      && isValidString(data.ifscCode, 0, 20)
+      && isValidString(data.secretaryName, 0, 80)
+      && isValidString(data.treasurerName, 0, 80)
+      && data.defaultMaintenanceAmount is number && data.defaultMaintenanceAmount >= 0 && data.defaultMaintenanceAmount <= 100000
+      && data.sinkingFundAmount is number && data.sinkingFundAmount >= 0 && data.sinkingFundAmount <= 50000
+      && data.repairFundAmount is number && data.repairFundAmount >= 0 && data.repairFundAmount <= 50000
+      && data.applyNonOccupancyCharge is bool
+      && data.nonOccupancyPercent is number && data.nonOccupancyPercent >= 0 && data.nonOccupancyPercent <= 10
+      && data.openingBankBalance is number && data.openingBankBalance >= -100000000 && data.openingBankBalance <= 500000000
+      && data.openingCashBalance is number && data.openingCashBalance >= -10000000 && data.openingCashBalance <= 50000000
+      && data.initialized is bool
+      && isValidCommitteeList(data.committeeUids)
+      && data.updatedAt is timestamp;
+    }
+
     function isValidBuildingConfig(data) {
       return data.keys().hasAll([
         'buildingName', 'address', 'registrationNo', 'totalFlats',
@@ -138,61 +209,73 @@ service cloud.firestore {
       && data.keys().hasOnly([
         'totalFlats', 'ownerOccupiedCount', 'rentedCount', 'emptyCount',
         'currentMonth', 'totalBilled', 'totalCollected', 'unpaidFlatsCount',
-        'totalArrears', 'totalExpenses', 'bankBalance', 'cashBalance', 'updatedAt'
+        'totalArrears', 'totalExpenses', 'bankBalance', 'cashBalance',
+        'chequesInClearing', 'pendingUtrAmount', 'memberAdvances', 'updatedAt'
       ])
       && data.totalFlats is number && data.totalFlats >= 0 && data.totalFlats <= 56
       && data.ownerOccupiedCount is number && data.ownerOccupiedCount >= 0 && data.ownerOccupiedCount <= 56
       && data.rentedCount is number && data.rentedCount >= 0 && data.rentedCount <= 56
       && data.emptyCount is number && data.emptyCount >= 0 && data.emptyCount <= 56
       && isValidMonth(data.currentMonth)
-      && data.totalBilled is number && data.totalBilled >= 0
-      && data.totalCollected is number && data.totalCollected >= 0
+      && data.totalBilled is number && data.totalBilled >= 0 && data.totalBilled <= 50000000
+      && data.totalCollected is number && data.totalCollected >= 0 && data.totalCollected <= 50000000
       && data.unpaidFlatsCount is number && data.unpaidFlatsCount >= 0 && data.unpaidFlatsCount <= 56
-      && data.totalArrears is number && data.totalArrears >= 0
-      && data.totalExpenses is number && data.totalExpenses >= 0
-      && data.bankBalance is number
-      && data.cashBalance is number
+      && data.totalArrears is number && data.totalArrears >= 0 && data.totalArrears <= 500000000
+      && data.totalExpenses is number && data.totalExpenses >= 0 && data.totalExpenses <= 500000000
+      && data.bankBalance is number && data.bankBalance >= -100000000 && data.bankBalance <= 500000000
+      && data.cashBalance is number && data.cashBalance >= -10000000 && data.cashBalance <= 50000000
+      && (!('chequesInClearing' in data) || (data.chequesInClearing is number && data.chequesInClearing >= 0))
+      && (!('pendingUtrAmount' in data) || (data.pendingUtrAmount is number && data.pendingUtrAmount >= 0))
+      && (!('memberAdvances' in data) || (data.memberAdvances is number && data.memberAdvances >= 0))
       && data.updatedAt is timestamp;
     }
 
     function isValidBuildingDirectory(data) {
       return data.keys().hasAll(['items', 'updatedAt'])
-      && data.keys().hasOnly(['items', 'updatedAt'])
-      && data.items is list && data.items.size() <= 56
-      && (data.items.size() == 0 || data.items[0] is map)
-      && data.updatedAt is timestamp;
+        && data.keys().hasOnly(['items', 'updatedAt'])
+        && data.items is list
+        && data.items.size() <= 56
+        && data.updatedAt is timestamp;
     }
 
     function isValidNoticeBoard(data) {
       return data.keys().hasAll(['items', 'updatedAt'])
-      && data.keys().hasOnly(['items', 'updatedAt'])
-      && data.items is list && data.items.size() <= 25
-      && (data.items.size() == 0 || data.items[0] is map)
-      && data.updatedAt is timestamp;
+        && data.keys().hasOnly(['items', 'updatedAt'])
+        && data.items is list
+        && data.items.size() <= 25
+        && data.updatedAt is timestamp;
     }
 
     function isValidBuildingRouting(data) {
       return data.keys().hasAll(['committeeUids', 'updatedAt'])
-      && data.keys().hasOnly(['committeeUids', 'updatedAt'])
-      && isValidCommitteeList(data.committeeUids)
-      && data.updatedAt is timestamp;
+        && data.keys().hasOnly(['committeeUids', 'updatedAt'])
+        && isValidCommitteeList(data.committeeUids)
+        && data.updatedAt is timestamp;
     }
 
     function isValidAdminRecord(data, uid) {
       return data.keys().hasAll(['uid', 'email', 'name', 'role', 'designation', 'createdAt'])
-      && data.keys().hasOnly(['uid', 'email', 'name', 'role', 'designation', 'createdAt'])
-      && data.uid == uid && isValidId(data.uid)
-      && isValidString(data.email, 3, 120)
-      && isValidString(data.name, 1, 80)
-      && data.role in ['secretary', 'treasurer', 'accountant']
-      && isValidString(data.designation, 1, 50)
-      && data.createdAt is timestamp;
+        && data.keys().hasOnly(['uid', 'email', 'name', 'role', 'designation', 'createdAt'])
+        && data.uid == uid
+        && isValidId(data.uid)
+        && isValidString(data.email, 3, 120)
+        && isValidString(data.name, 1, 80)
+        && data.role in ['secretary', 'treasurer', 'accountant']
+        && isValidString(data.designation, 1, 50)
+        && data.createdAt is timestamp;
     }
 
     function isValidBuildingMember(data, uid) {
-      return data.keys().hasAll(['uid', 'email', 'name', 'flatId', 'memberType', 'status', 'committeeUids', 'createdAt', 'updatedAt'])
-      && data.keys().hasOnly(['uid', 'email', 'name', 'flatId', 'memberType', 'status', 'committeeUids', 'createdAt', 'updatedAt'])
-      && data.uid == uid && isValidId(data.uid)
+      return data.keys().hasAll([
+        'uid', 'email', 'name', 'flatId', 'memberType', 'status',
+        'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'email', 'name', 'flatId', 'memberType', 'status',
+        'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.uid == uid
+      && isValidId(data.uid)
       && isValidString(data.email, 3, 120)
       && isValidString(data.name, 1, 80)
       && isValidFlatId(data.flatId)
@@ -204,9 +287,16 @@ service cloud.firestore {
     }
 
     function isValidAccessRequest(data, uid) {
-      return data.keys().hasAll(['uid', 'email', 'name', 'requestedFlatId', 'memberType', 'phone', 'note', 'status', 'committeeUids', 'createdAt', 'updatedAt'])
-      && data.keys().hasOnly(['uid', 'email', 'name', 'requestedFlatId', 'memberType', 'phone', 'note', 'status', 'committeeUids', 'createdAt', 'updatedAt'])
-      && data.uid == uid && isValidId(data.uid)
+      return data.keys().hasAll([
+        'uid', 'email', 'name', 'requestedFlatId', 'memberType', 'phone',
+        'note', 'status', 'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'email', 'name', 'requestedFlatId', 'memberType', 'phone',
+        'note', 'status', 'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.uid == uid
+      && isValidId(data.uid)
       && isValidString(data.email, 3, 120)
       && isValidString(data.name, 1, 80)
       && isValidFlatId(data.requestedFlatId)
@@ -227,22 +317,27 @@ service cloud.firestore {
       ])
       && data.keys().hasOnly([
         'flatNumber', 'wing', 'floor', 'bhkType', 'areaSqFt', 'occupancyStatus',
-        'ownerName', 'tenantName', 'parkingSlot', 'vehicleNumbers',
-        'monthlyMaintenance', 'residentUid', 'committeeUids', 'createdAt', 'updatedAt'
+        'ownerName', 'jointOwnerNames', 'tenantName', 'parkingSlot', 'vehicleNumbers',
+        'monthlyMaintenance', 'nocExempt', 'residentUid', 'residentUids',
+        'committeeUids', 'createdAt', 'updatedAt'
       ])
-      && data.flatNumber == flatId && isValidFlatId(data.flatNumber)
+      && data.flatNumber == flatId
+      && isValidFlatId(data.flatNumber)
       && data.wing in ['A1', 'A2']
       && data.floor is number && data.floor >= 1 && data.floor <= 7
       && data.bhkType in ['1 BHK', '2 BHK']
       && data.areaSqFt is number && data.areaSqFt >= 300 && data.areaSqFt <= 5000
       && data.occupancyStatus in ['owner_occupied', 'rented', 'empty']
       && isValidString(data.ownerName, 1, 80)
+      && (!('jointOwnerNames' in data) || (data.jointOwnerNames is list && data.jointOwnerNames.size() <= 4))
       && isValidString(data.tenantName, 0, 80)
       && isValidString(data.parkingSlot, 0, 20)
       && data.vehicleNumbers is list && data.vehicleNumbers.size() <= 4
       && (data.vehicleNumbers.size() == 0 || (data.vehicleNumbers[0] is string && data.vehicleNumbers[0].size() <= 20))
       && data.monthlyMaintenance is number && data.monthlyMaintenance >= 0 && data.monthlyMaintenance <= 100000
+      && (!('nocExempt' in data) || data.nocExempt is bool)
       && isValidString(data.residentUid, 0, 128)
+      && (!('residentUids' in data) || isValidResidentUids(data.residentUids))
       && isValidCommitteeList(data.committeeUids)
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
@@ -251,15 +346,16 @@ service cloud.firestore {
     function isValidFlatPrivateContacts(data, flatId) {
       return data.keys().hasAll([
         'flatId', 'ownerPhone', 'ownerEmail', 'tenantPhone', 'leaseStart', 'leaseEnd',
-        'policeVerified', 'monthlyRent', 'emptySince', 'emptyKeyHolder', 'emptyKeyPhone',
-        'notes', 'updatedAt'
+        'policeVerified', 'monthlyRent', 'emptySince', 'emptyKeyHolder',
+        'emptyKeyPhone', 'notes', 'updatedAt'
       ])
       && data.keys().hasOnly([
         'flatId', 'ownerPhone', 'ownerEmail', 'tenantPhone', 'leaseStart', 'leaseEnd',
-        'policeVerified', 'monthlyRent', 'emptySince', 'emptyKeyHolder', 'emptyKeyPhone',
-        'notes', 'updatedAt'
+        'policeVerified', 'monthlyRent', 'emptySince', 'emptyKeyHolder',
+        'emptyKeyPhone', 'notes', 'updatedAt'
       ])
-      && data.flatId == flatId && isValidFlatId(data.flatId)
+      && data.flatId == flatId
+      && isValidFlatId(data.flatId)
       && isValidString(data.ownerPhone, 0, 20)
       && isValidString(data.ownerEmail, 0, 120)
       && isValidString(data.tenantPhone, 0, 20)
@@ -274,30 +370,111 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidOwnershipHistory(data, flatId, historyId) {
+      return data.keys().hasAll([
+        'historyId', 'flatId', 'ownerName', 'jointOwnerNames', 'fromDate', 'toDate',
+        'shareCertificateNo', 'notes', 'recordedByUid', 'recordedByName', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'historyId', 'flatId', 'ownerName', 'jointOwnerNames', 'fromDate', 'toDate',
+        'shareCertificateNo', 'notes', 'recordedByUid', 'recordedByName', 'createdAt'
+      ])
+      && data.historyId == historyId
+      && data.flatId == flatId
+      && isValidFlatId(data.flatId)
+      && isValidString(data.ownerName, 1, 80)
+      && data.jointOwnerNames is list && data.jointOwnerNames.size() <= 4
+      && isValidString(data.fromDate, 0, 20)
+      && isValidString(data.toDate, 0, 20)
+      && isValidString(data.shareCertificateNo, 0, 40)
+      && isValidString(data.notes, 0, 400)
+      && isValidId(data.recordedByUid)
+      && isValidString(data.recordedByName, 1, 80)
+      && data.createdAt is timestamp;
+    }
+
+    function isValidTenancyHistory(data, flatId, historyId) {
+      return data.keys().hasAll([
+        'historyId', 'flatId', 'tenantName', 'leaseStart', 'leaseEnd',
+        'monthlyRent', 'policeVerified', 'notes', 'recordedByUid', 'recordedByName', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'historyId', 'flatId', 'tenantName', 'leaseStart', 'leaseEnd',
+        'monthlyRent', 'policeVerified', 'notes', 'recordedByUid', 'recordedByName', 'createdAt'
+      ])
+      && data.historyId == historyId
+      && data.flatId == flatId
+      && isValidFlatId(data.flatId)
+      && isValidString(data.tenantName, 1, 80)
+      && isValidString(data.leaseStart, 0, 20)
+      && isValidString(data.leaseEnd, 0, 20)
+      && data.monthlyRent is number && data.monthlyRent >= 0 && data.monthlyRent <= 500000
+      && data.policeVerified is bool
+      && isValidString(data.notes, 0, 400)
+      && isValidId(data.recordedByUid)
+      && isValidString(data.recordedByName, 1, 80)
+      && data.createdAt is timestamp;
+    }
+
+    function isValidChargeSchedule(data, scheduleId) {
+      return data.keys().hasAll([
+        'scheduleId', 'title', 'resolutionNumber', 'effectiveFrom', 'effectiveTo',
+        'heads', 'status', 'createdByUid', 'createdByName',
+        'approvedByUid', 'approvedByName', 'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'scheduleId', 'title', 'resolutionNumber', 'effectiveFrom', 'effectiveTo',
+        'heads', 'status', 'createdByUid', 'createdByName',
+        'approvedByUid', 'approvedByName', 'committeeUids', 'createdAt', 'updatedAt'
+      ])
+      && data.scheduleId == scheduleId
+      && isValidId(data.scheduleId)
+      && isValidString(data.title, 1, 120)
+      && isValidString(data.resolutionNumber, 0, 80)
+      && isValidMonth(data.effectiveFrom)
+      && isValidString(data.effectiveTo, 0, 10)
+      && data.heads is list && data.heads.size() >= 1 && data.heads.size() <= 15
+      && data.status in ['draft', 'approved', 'superseded']
+      && isValidId(data.createdByUid)
+      && isValidString(data.createdByName, 1, 80)
+      && isValidString(data.approvedByUid, 0, 128)
+      && isValidString(data.approvedByName, 0, 80)
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     function isValidMaintenanceBill(data, billId) {
       return data.keys().hasAll([
         'billId', 'flatId', 'billingMonth', 'ownerName', 'occupancyStatus',
-        'baseAmount', 'sinkingFund', 'nonOccupancyCharge', 'lateFee', 'totalAmount', 'amountPaid',
-        'status', 'dueDate', 'paymentMode', 'paymentRef', 'receiptNo', 'paidDate',
+        'baseAmount', 'sinkingFund', 'nonOccupancyCharge', 'lateFee',
+        'totalAmount', 'amountPaid', 'status', 'dueDate',
+        'paymentMode', 'paymentRef', 'receiptNo', 'paidDate',
         'residentUid', 'committeeUids', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
         'billId', 'flatId', 'billingMonth', 'ownerName', 'occupancyStatus',
-        'baseAmount', 'sinkingFund', 'nonOccupancyCharge', 'lateFee', 'totalAmount', 'amountPaid',
-        'status', 'dueDate', 'paymentMode', 'paymentRef', 'receiptNo', 'paidDate',
-        'residentUid', 'committeeUids', 'createdAt', 'updatedAt'
+        'baseAmount', 'sinkingFund', 'nonOccupancyCharge', 'lateFee',
+        'otherCharges', 'lineItems', 'chargeScheduleId',
+        'totalAmount', 'amountPaid', 'status', 'dueDate',
+        'paymentMode', 'paymentRef', 'receiptNo', 'paidDate',
+        'residentUid', 'residentUids', 'committeeUids', 'createdAt', 'updatedAt'
       ])
-      && data.billId == billId && isValidId(data.billId) && data.billId.size() <= 40
+      && data.billId == billId
+      && isValidId(data.billId)
       && isValidFlatId(data.flatId)
       && isValidMonth(data.billingMonth)
       && isValidString(data.ownerName, 1, 80)
       && data.occupancyStatus in ['owner_occupied', 'rented', 'empty']
       && data.baseAmount is number && data.baseAmount >= 0 && data.baseAmount <= 100000
       && data.sinkingFund is number && data.sinkingFund >= 0 && data.sinkingFund <= 50000
-      && data.nonOccupancyCharge is number && data.nonOccupancyCharge >= 0 && data.nonOccupancyCharge <= 10000
+      && data.nonOccupancyCharge is number && data.nonOccupancyCharge >= 0 && data.nonOccupancyCharge <= 20000
       && data.lateFee is number && data.lateFee >= 0 && data.lateFee <= 50000
-      && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 200000
-      && data.amountPaid is number && data.amountPaid >= 0 && data.amountPaid <= 200000
+      && (!('otherCharges' in data) || (data.otherCharges is number && data.otherCharges >= 0 && data.otherCharges <= 200000))
+      && (!('lineItems' in data) || (data.lineItems is list && data.lineItems.size() <= 15))
+      && (!('chargeScheduleId' in data) || isValidString(data.chargeScheduleId, 0, 64))
+      && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 500000
+      && data.amountPaid is number && data.amountPaid >= 0 && data.amountPaid <= data.totalAmount
       && data.status in ['unpaid', 'pending_verification', 'partial', 'paid']
       && isValidString(data.dueDate, 0, 20)
       && data.paymentMode in ['', 'UPI', 'Bank Transfer', 'Cash', 'Cheque']
@@ -305,28 +482,152 @@ service cloud.firestore {
       && isValidString(data.receiptNo, 0, 40)
       && isValidString(data.paidDate, 0, 20)
       && isValidString(data.residentUid, 0, 128)
+      && (!('residentUids' in data) || isValidResidentUids(data.residentUids))
       && isValidCommitteeList(data.committeeUids)
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
 
-    function isValidExpense(data, expenseId) {
+    function isValidSocietyPayment(data, paymentId) {
+      return data.keys().hasAll([
+        'paymentId', 'flatId', 'ownerName', 'amount', 'paymentMode', 'paymentRef',
+        'submittedDate', 'verificationStatus', 'allocations', 'unallocatedAmount',
+        'createdByUid', 'createdByName', 'payerUid', 'verifiedByUid', 'verifiedByName',
+        'verifiedAtIso', 'rejectionOrBounceReason', 'receiptId', 'receiptNo',
+        'journalEntryId', 'reversalJournalEntryId', 'residentUids', 'committeeUids',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'paymentId', 'flatId', 'ownerName', 'amount', 'paymentMode', 'paymentRef',
+        'chequeNumber', 'chequeDate', 'chequeBank',
+        'submittedDate', 'verificationStatus', 'allocations', 'unallocatedAmount',
+        'createdByUid', 'createdByName', 'payerUid', 'verifiedByUid', 'verifiedByName',
+        'verifiedAtIso', 'rejectionOrBounceReason', 'receiptId', 'receiptNo',
+        'journalEntryId', 'reversalJournalEntryId', 'residentUids', 'committeeUids',
+        'createdAt', 'updatedAt'
+      ])
+      && data.paymentId == paymentId
+      && isValidId(data.paymentId)
+      && isValidFlatId(data.flatId)
+      && isValidString(data.ownerName, 1, 80)
+      && data.amount is number && data.amount > 0 && data.amount <= 2000000
+      && data.paymentMode in ['UPI', 'Bank Transfer', 'Cash', 'Cheque']
+      && isValidString(data.paymentRef, 0, 80)
+      && (!('chequeNumber' in data) || isValidString(data.chequeNumber, 0, 40))
+      && (!('chequeDate' in data) || isValidString(data.chequeDate, 0, 20))
+      && (!('chequeBank' in data) || isValidString(data.chequeBank, 0, 80))
+      && isValidString(data.submittedDate, 0, 20)
+      && data.verificationStatus in ['submitted_unverified', 'pending_clearance', 'verified_cleared', 'rejected', 'bounced', 'reversed']
+      && data.allocations is list && data.allocations.size() <= 24
+      && data.unallocatedAmount is number && data.unallocatedAmount >= 0 && data.unallocatedAmount <= data.amount
+      && isValidId(data.createdByUid)
+      && isValidString(data.createdByName, 1, 80)
+      && isValidString(data.payerUid, 0, 128)
+      && isValidString(data.verifiedByUid, 0, 128)
+      && isValidString(data.verifiedByName, 0, 80)
+      && isValidString(data.verifiedAtIso, 0, 40)
+      && isValidString(data.rejectionOrBounceReason, 0, 300)
+      && isValidString(data.receiptId, 0, 64)
+      && isValidString(data.receiptNo, 0, 40)
+      && isValidString(data.journalEntryId, 0, 64)
+      && isValidString(data.reversalJournalEntryId, 0, 64)
+      && isValidResidentUids(data.residentUids)
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentReceipt(data, receiptId) {
+      return data.keys().hasAll([
+        'receiptId', 'receiptNo', 'paymentId', 'flatId', 'ownerName', 'amount',
+        'paymentMode', 'paymentRef', 'allocations', 'unallocatedAmount',
+        'status', 'issuedByUid', 'issuedByName', 'issuedDate', 'cancelledReason',
+        'residentUids', 'committeeUids', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'receiptId', 'receiptNo', 'paymentId', 'flatId', 'ownerName', 'amount',
+        'paymentMode', 'paymentRef', 'allocations', 'unallocatedAmount',
+        'status', 'issuedByUid', 'issuedByName', 'issuedDate', 'cancelledReason',
+        'residentUids', 'committeeUids', 'createdAt'
+      ])
+      && data.receiptId == receiptId
+      && isValidId(data.receiptId)
+      && isValidString(data.receiptNo, 4, 40)
+      && isValidId(data.paymentId)
+      && isValidFlatId(data.flatId)
+      && isValidString(data.ownerName, 1, 80)
+      && data.amount is number && data.amount > 0 && data.amount <= 2000000
+      && data.paymentMode in ['UPI', 'Bank Transfer', 'Cash', 'Cheque']
+      && isValidString(data.paymentRef, 0, 80)
+      && data.allocations is list && data.allocations.size() <= 24
+      && data.unallocatedAmount is number && data.unallocatedAmount >= 0 && data.unallocatedAmount <= data.amount
+      && data.status in ['valid', 'cancelled_bounced']
+      && isValidId(data.issuedByUid)
+      && isValidString(data.issuedByName, 1, 80)
+      && isValidString(data.issuedDate, 0, 20)
+      && isValidString(data.cancelledReason, 0, 300)
+      && isValidResidentUids(data.residentUids)
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp;
+    }
+
+    function isValidJournalEntry(data, entryId) {
+      return data.keys().hasAll([
+        'entryId', 'entryDate', 'billingMonth', 'entryType', 'referenceType',
+        'referenceId', 'description', 'lines', 'totalDebit', 'totalCredit',
+        'reversesEntryId', 'postedByUid', 'postedByName', 'approvedByUid',
+        'committeeUids', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'entryId', 'entryDate', 'billingMonth', 'entryType', 'referenceType',
+        'referenceId', 'description', 'lines', 'totalDebit', 'totalCredit',
+        'reversesEntryId', 'postedByUid', 'postedByName', 'approvedByUid',
+        'committeeUids', 'createdAt'
+      ])
+      && data.entryId == entryId
+      && isValidId(data.entryId)
+      && isValidString(data.entryDate, 8, 20)
+      && isValidMonth(data.billingMonth)
+      && data.entryType in ['opening_balance', 'payment_verified', 'payment_reversal', 'expense_paid', 'expense_reversal', 'adjustment']
+      && data.referenceType in ['payment', 'expense', 'config', 'bill']
+      && isValidString(data.referenceId, 1, 64)
+      && isValidString(data.description, 1, 240)
+      && data.lines is list && data.lines.size() >= 2 && data.lines.size() <= 20
+      && data.totalDebit is number && data.totalDebit > 0
+      && data.totalCredit is number && data.totalCredit > 0
+      && data.totalDebit == data.totalCredit
+      && isValidString(data.reversesEntryId, 0, 64)
+      && isValidId(data.postedByUid)
+      && isValidString(data.postedByName, 1, 80)
+      && isValidString(data.approvedByUid, 0, 128)
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp;
+    }
+
+    function isValidSocietyExpense(data, expenseId) {
       return data.keys().hasAll([
         'expenseId', 'date', 'billingMonth', 'category', 'title', 'vendorName',
-        'amount', 'paymentMode', 'voucherRef', 'notes', 'recordedByUid',
-        'recordedByName', 'committeeUids', 'createdAt', 'updatedAt'
+        'amount', 'paymentMode', 'voucherRef', 'notes',
+        'recordedByUid', 'recordedByName', 'committeeUids', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
         'expenseId', 'date', 'billingMonth', 'category', 'title', 'vendorName',
-        'amount', 'paymentMode', 'voucherRef', 'notes', 'recordedByUid',
-        'recordedByName', 'committeeUids', 'createdAt', 'updatedAt'
+        'amount', 'paymentMode', 'voucherRef', 'notes', 'status',
+        'recordedByUid', 'recordedByName',
+        'approvedByUid', 'approvedByName', 'approvedAtIso',
+        'paidByUid', 'paidByName', 'paidAtIso',
+        'rejectionReason', 'reversalReason',
+        'journalEntryId', 'reversalJournalEntryId',
+        'committeeUids', 'createdAt', 'updatedAt'
       ])
-      && data.expenseId == expenseId && isValidId(data.expenseId) && data.expenseId.size() <= 64
+      && data.expenseId == expenseId
+      && isValidId(data.expenseId)
       && isValidString(data.date, 8, 20)
       && isValidMonth(data.billingMonth)
       && data.category in [
         'Security & Watchman', 'Common Electricity', 'Water & Tanker',
-        'Lift AMC', 'Housekeeping', 'Repairs & Maintenance', 'Office & Admin', 'Other'
+        'Lift AMC', 'Housekeeping', 'Repairs & Maintenance',
+        'Office & Admin', 'Other'
       ]
       && isValidString(data.title, 1, 120)
       && isValidString(data.vendorName, 0, 80)
@@ -334,11 +635,44 @@ service cloud.firestore {
       && data.paymentMode in ['Bank', 'Cash']
       && isValidString(data.voucherRef, 0, 80)
       && isValidString(data.notes, 0, 400)
+      && (!('status' in data) || data.status in ['draft', 'submitted', 'approved', 'rejected', 'paid', 'reversed', 'cancelled'])
       && isValidId(data.recordedByUid)
       && isValidString(data.recordedByName, 1, 80)
+      && (!('approvedByUid' in data) || isValidString(data.approvedByUid, 0, 128))
+      && (!('approvedByName' in data) || isValidString(data.approvedByName, 0, 80))
+      && (!('approvedAtIso' in data) || isValidString(data.approvedAtIso, 0, 40))
+      && (!('paidByUid' in data) || isValidString(data.paidByUid, 0, 128))
+      && (!('paidByName' in data) || isValidString(data.paidByName, 0, 80))
+      && (!('paidAtIso' in data) || isValidString(data.paidAtIso, 0, 40))
+      && (!('rejectionReason' in data) || isValidString(data.rejectionReason, 0, 300))
+      && (!('reversalReason' in data) || isValidString(data.reversalReason, 0, 300))
+      && (!('journalEntryId' in data) || isValidString(data.journalEntryId, 0, 64))
+      && (!('reversalJournalEntryId' in data) || isValidString(data.reversalJournalEntryId, 0, 64))
       && isValidCommitteeList(data.committeeUids)
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data, logId) {
+      return data.keys().hasAll([
+        'logId', 'eventType', 'actorUid', 'actorName', 'actorRole',
+        'targetType', 'targetId', 'summary', 'committeeUids', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'logId', 'eventType', 'actorUid', 'actorName', 'actorRole',
+        'targetType', 'targetId', 'summary', 'committeeUids', 'createdAt'
+      ])
+      && data.logId == logId
+      && isValidId(data.logId)
+      && isValidString(data.eventType, 3, 40)
+      && isValidId(data.actorUid)
+      && isValidString(data.actorName, 1, 80)
+      && isValidString(data.actorRole, 1, 40)
+      && isValidString(data.targetType, 1, 40)
+      && isValidString(data.targetId, 1, 128)
+      && isValidString(data.summary, 1, 300)
+      && isValidCommitteeList(data.committeeUids)
+      && data.createdAt is timestamp;
     }
 
     function isValidNotice(data) {
@@ -387,23 +721,23 @@ service cloud.firestore {
       return data.keys().hasAll([
         'requestId', 'flatId', 'residentUid', 'residentName', 'requestType',
         'summary', 'proposedVehicleNumbers', 'details', 'status',
-        'reviewedByUid', 'reviewedByName', 'reviewNote', 'committeeUids',
-        'createdAt', 'updatedAt'
+        'reviewedByUid', 'reviewedByName', 'reviewNote',
+        'committeeUids', 'createdAt', 'updatedAt'
       ])
       && data.keys().hasOnly([
         'requestId', 'flatId', 'residentUid', 'residentName', 'requestType',
         'summary', 'proposedVehicleNumbers', 'details', 'status',
-        'reviewedByUid', 'reviewedByName', 'reviewNote', 'committeeUids',
-        'createdAt', 'updatedAt'
+        'reviewedByUid', 'reviewedByName', 'reviewNote',
+        'committeeUids', 'createdAt', 'updatedAt'
       ])
-      && data.requestId == requestId && isValidId(data.requestId) && data.requestId.size() <= 64
+      && data.requestId == requestId
+      && isValidId(data.requestId)
       && isValidFlatId(data.flatId)
       && isValidId(data.residentUid)
       && isValidString(data.residentName, 1, 80)
       && data.requestType in ['vehicle_update', 'contact_update', 'general_record']
       && isValidString(data.summary, 1, 120)
       && data.proposedVehicleNumbers is list && data.proposedVehicleNumbers.size() <= 4
-      && (data.proposedVehicleNumbers.size() == 0 || (data.proposedVehicleNumbers[0] is string && data.proposedVehicleNumbers[0].size() <= 20))
       && isValidString(data.details, 1, 600)
       && data.status in ['pending_approval', 'approved', 'rejected']
       && isValidString(data.reviewedByUid, 0, 128)
@@ -427,11 +761,12 @@ service cloud.firestore {
         'bankExpenses', 'cashExpenses', 'netDeltaBank', 'netDeltaCash',
         'purged', 'archivedByUid', 'archivedByName', 'committeeUids', 'createdAt'
       ])
-      && data.archiveId == archiveId && isValidId(data.archiveId) && data.archiveId.size() <= 64
+      && data.archiveId == archiveId
+      && isValidId(data.archiveId)
       && isValidString(data.label, 1, 100)
       && isValidMonth(data.cutoffMonth)
-      && data.billsCount is number && data.billsCount >= 0 && data.billsCount <= 100000
-      && data.expensesCount is number && data.expensesCount >= 0 && data.expensesCount <= 100000
+      && data.billsCount is number && data.billsCount >= 0 && data.billsCount <= 10000
+      && data.expensesCount is number && data.expensesCount >= 0 && data.expensesCount <= 10000
       && data.totalBilled is number && data.totalBilled >= 0
       && data.totalCollected is number && data.totalCollected >= 0
       && data.bankCollections is number && data.bankCollections >= 0
@@ -448,445 +783,781 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // Collection Rules
+    // Building Singletons (Public vs Private Split)
     // -------------------------------------------------------------------------
-
-    // 1. Building singletons: /building/config, /building/summary, /building/directory, /building/noticeBoard
-    match /building/config {
+    match /building/publicConfig {
       allow get: if isCommitteeStaff() || isApprovedMember();
-      allow create: if isVerifiedUser()
+      allow list: if false;
+      allow create, update: if canApprove()
+        && isValidBuildingPublicConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /building/privateConfig {
+      // Strictly Committee-Only: residents can NEVER read bank account, IFSC, or operational config
+      allow get: if isCommitteeStaff();
+      allow list: if false;
+      allow create: if canApprove()
+        && isValidBuildingPrivateConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if (
+        canApprove()
+        && isValidBuildingPrivateConfig(incoming())
+        && incoming().updatedAt == request.time
+      ) || (
+        isAppOwner()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids', 'updatedAt'])
+        && isValidBuildingPrivateConfig(incoming())
+        && incoming().updatedAt == request.time
+      );
+      allow delete: if false;
+    }
+
+    match /building/config {
+      // Legacy compatibility doc strictly Committee-Only (never readable by residents)
+      allow get: if isCommitteeStaff();
+      allow list: if false;
+      allow create: if canApprove()
+        && isValidBuildingConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if (
+        canApprove()
         && isValidBuildingConfig(incoming())
         && incoming().updatedAt == request.time
-        && isCommitteeStaff();
-      allow update: if isVerifiedUser()
+      ) || (
+        isAppOwner()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids', 'updatedAt'])
         && isValidBuildingConfig(incoming())
         && incoming().updatedAt == request.time
-        && isCommitteeStaff()
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'buildingName', 'address', 'registrationNo', 'totalFlats',
-          'defaultMaintenanceAmount', 'sinkingFundAmount',
-          'applyNonOccupancyCharge', 'nonOccupancyPercent',
-          'openingBankBalance', 'openingCashBalance',
-          'upiId', 'bankName', 'accountNumber', 'ifscCode', 'secretaryName',
-          'initialized', 'committeeUids', 'updatedAt'
-        ]);
+      );
+      allow delete: if false;
     }
 
     match /building/summary {
       allow get: if isCommitteeStaff() || isApprovedMember();
-      allow create: if isVerifiedUser()
+      allow list: if false;
+      allow create, update: if isCommitteeStaff()
         && isValidBuildingSummary(incoming())
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff();
-      allow update: if isVerifiedUser()
-        && isValidBuildingSummary(incoming())
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff()
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'totalFlats', 'ownerOccupiedCount', 'rentedCount', 'emptyCount',
-          'currentMonth', 'totalBilled', 'totalCollected', 'unpaidFlatsCount',
-          'totalArrears', 'totalExpenses', 'bankBalance', 'cashBalance', 'updatedAt'
-        ]);
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
     }
 
     match /building/directory {
       allow get: if isCommitteeStaff() || isApprovedMember();
-      allow create: if isVerifiedUser()
+      allow list: if false;
+      allow create, update: if isCommitteeStaff()
         && isValidBuildingDirectory(incoming())
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff();
-      allow update: if isVerifiedUser()
-        && isValidBuildingDirectory(incoming())
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedAt']);
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
     }
 
     match /building/noticeBoard {
       allow get: if isCommitteeStaff() || isApprovedMember();
-      allow create: if isVerifiedUser()
+      allow list: if false;
+      allow create, update: if isCommitteeStaff()
         && isValidNoticeBoard(incoming())
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff();
-      allow update: if isVerifiedUser()
-        && isValidNoticeBoard(incoming())
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedAt']);
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
     }
 
     match /building/routing {
       allow get: if isVerifiedUser();
-      allow create: if isVerifiedUser()
+      allow list: if false;
+      allow create, update: if canApprove()
         && isValidBuildingRouting(incoming())
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff();
-      allow update: if isVerifiedUser()
-        && isValidBuildingRouting(incoming())
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids', 'updatedAt']);
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
     }
 
-    // 2. Committee Role Assignments: /admins/{uid} (App Owner sole control)
+    // -------------------------------------------------------------------------
+    // Committee Roles (/admins/{uid}) — App Owner Only
+    // -------------------------------------------------------------------------
     match /admins/{uid} {
-      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isCommitteeStaff());
+      allow get: if isValidId(uid) && (isAppOwner() || (isVerifiedUser() && request.auth.uid == uid));
       allow list: if isAppOwner();
-      allow create: if isVerifiedUser()
-        && isValidId(uid)
-        && isValidAdminRecord(incoming(), uid)
-        && incoming().createdAt == request.time
-        && isAppOwner();
-      allow update: if isVerifiedUser()
-        && isValidId(uid)
-        && isValidAdminRecord(incoming(), uid)
-        && incoming().createdAt == existing().createdAt
-        && incoming().uid == existing().uid
+      allow create: if isValidId(uid)
         && isAppOwner()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'name', 'role', 'designation']);
-      allow delete: if isVerifiedUser() && isValidId(uid) && isAppOwner();
+        && isValidAdminRecord(incoming(), uid)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(uid)
+        && isAppOwner()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'name', 'role', 'designation'])
+        && isValidAdminRecord(incoming(), uid)
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(uid) && isAppOwner();
     }
 
-    // 3. Approved Building Members: /members/{uid}
+    // -------------------------------------------------------------------------
+    // Building Members (/members/{uid})
+    // -------------------------------------------------------------------------
     match /members/{uid} {
-      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isCommitteeStaff());
+      allow get: if isValidId(uid) && (isCommitteeStaff() || (isVerifiedUser() && request.auth.uid == uid));
       allow list: if isCommitteeMemberInResource();
-      allow create: if isVerifiedUser()
-        && isValidId(uid)
+      allow create: if isValidId(uid)
+        && canApprove()
         && isValidBuildingMember(incoming(), uid)
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && canApprove();
-      allow update: if isVerifiedUser()
-        && isValidId(uid)
-        && isValidBuildingMember(incoming(), uid)
-        && incoming().createdAt == existing().createdAt
-        && incoming().uid == existing().uid
-        && incoming().updatedAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(uid)
         && canApprove()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'flatId', 'memberType', 'status', 'committeeUids', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isValidId(uid) && isAppOwner();
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'flatId', 'memberType', 'status', 'committeeUids', 'updatedAt'])
+        && isValidBuildingMember(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
     }
 
-    // 4. Private Building Access Requests: /accessRequests/{uid}
+    // -------------------------------------------------------------------------
+    // Private Building Access Requests (/accessRequests/{uid})
+    // -------------------------------------------------------------------------
     match /accessRequests/{uid} {
-      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isCommitteeStaff());
+      allow get: if isValidId(uid) && (isCommitteeStaff() || (isVerifiedUser() && request.auth.uid == uid));
       allow list: if isCommitteeMemberInResource();
-      allow create: if isVerifiedUser()
-        && isValidId(uid)
+
+      allow create: if isValidId(uid)
+        && isVerifiedUser()
         && request.auth.uid == uid
         && isValidAccessRequest(incoming(), uid)
         && incoming().email == request.auth.token.email
         && incoming().status == 'pending'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser()
-        && isValidId(uid)
-        && isValidAccessRequest(incoming(), uid)
-        && incoming().uid == existing().uid
-        && incoming().email == existing().email
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          (canApprove() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'committeeUids', 'updatedAt']))
-          || (
-            request.auth.uid == uid
-            && existing().status == 'rejected'
-            && incoming().status == 'pending'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'requestedFlatId', 'memberType', 'phone', 'note', 'status', 'updatedAt'])
-          )
-        );
-      allow delete: if isVerifiedUser() && isValidId(uid) && canApprove();
+
+      allow update: if isValidId(uid) && (
+        (
+          canApprove()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'committeeUids', 'updatedAt'])
+          && isValidAccessRequest(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          isVerifiedUser()
+          && request.auth.uid == uid
+          && existing().status == 'rejected'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'requestedFlatId', 'memberType', 'phone', 'note', 'status', 'updatedAt'])
+          && isValidAccessRequest(incoming(), uid)
+          && incoming().status == 'pending'
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+      );
+
+      allow delete: if false;
     }
 
-    // 5. All 56 Flats Directory: /flats/{flatId}
-    // Residents can view ONLY their own flat (read-only) and CANNOT edit any existing flat record directly.
+    // -------------------------------------------------------------------------
+    // 56 Flats Directory (/flats/{flatId}) & Isolated Subcollections
+    // -------------------------------------------------------------------------
     match /flats/{flatId} {
-      allow get: if isSignedIn() && isValidFlatId(flatId) && (
-        isCommitteeStaff() || (isApprovedMember() && existing().residentUid == request.auth.uid)
+      allow get: if isValidFlatId(flatId) && (
+        isCommitteeStaff()
+        || (isApprovedMember() && isLinkedResidentOnDoc(existing()))
       );
       allow list: if isCommitteeMemberInResource()
-        || (isVerifiedUser() && existing().residentUid == request.auth.uid);
-      allow create: if isVerifiedUser()
-        && isValidFlatId(flatId)
+        || isLinkedResidentOnDoc(existing());
+
+      allow create: if isValidFlatId(flatId)
+        && isCommitteeStaff()
         && isValidFlat(incoming(), flatId)
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff();
-      allow update: if isVerifiedUser()
-        && isValidFlatId(flatId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidFlatId(flatId)
+        && isCommitteeStaff()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'bhkType', 'areaSqFt', 'occupancyStatus', 'ownerName', 'jointOwnerNames',
+          'tenantName', 'parkingSlot', 'vehicleNumbers', 'monthlyMaintenance',
+          'nocExempt', 'residentUid', 'residentUids', 'committeeUids', 'updatedAt'
+        ])
         && isValidFlat(incoming(), flatId)
         && incoming().flatNumber == existing().flatNumber
         && incoming().wing == existing().wing
         && incoming().floor == existing().floor
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff()
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'bhkType', 'areaSqFt', 'occupancyStatus', 'ownerName', 'tenantName',
-          'parkingSlot', 'vehicleNumbers', 'monthlyMaintenance', 'residentUid',
-          'committeeUids', 'updatedAt'
-        ]);
-      allow delete: if isVerifiedUser() && isLegacyOrValidFlatId(flatId) && isAppOwner();
+        && incoming().updatedAt == request.time;
 
-      // Pillar 6: PII Isolated Private Contact & Lease Subcollection
-      // Strictly committee-only so personal phone numbers, emails, rent, and IDs stay hidden from regular residents.
+      allow delete: if false;
+
+      // Isolated Private Contacts & Lease Subcollection (Master Gate via Parent Flat)
       match /private/{docId} {
-        allow get: if isSignedIn()
-          && isValidFlatId(flatId)
+        allow get: if isValidFlatId(flatId) && docId == 'contacts' && (
+          isCommitteeStaff()
+          || (
+            isApprovedMember()
+            && exists(/databases/$(database)/documents/flats/$(flatId))
+            && isLinkedResidentOnDoc(get(/databases/$(database)/documents/flats/$(flatId)).data)
+          )
+        );
+        allow list: if false;
+        allow create, update: if isValidFlatId(flatId)
           && docId == 'contacts'
-          && isCommitteeStaff();
-        allow create: if isVerifiedUser()
-          && isValidFlatId(flatId)
-          && docId == 'contacts'
-          && isValidFlatPrivateContacts(incoming(), flatId)
-          && incoming().updatedAt == request.time
-          && existsAfter(/databases/$(database)/documents/flats/$(flatId))
-          && isCommitteeStaff();
-        allow update: if isVerifiedUser()
-          && isValidFlatId(flatId)
-          && docId == 'contacts'
-          && isValidFlatPrivateContacts(incoming(), flatId)
-          && incoming().flatId == existing().flatId
-          && incoming().updatedAt == request.time
           && isCommitteeStaff()
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'ownerPhone', 'ownerEmail', 'tenantPhone', 'leaseStart', 'leaseEnd',
-            'policeVerified', 'monthlyRent', 'emptySince', 'emptyKeyHolder',
-            'emptyKeyPhone', 'notes', 'updatedAt'
-          ]);
-        allow delete: if isVerifiedUser() && isLegacyOrValidFlatId(flatId) && docId == 'contacts' && isAppOwner();
+          && exists(/databases/$(database)/documents/flats/$(flatId))
+          && isValidFlatPrivateContacts(incoming(), flatId)
+          && incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
+
+      // Committee-Only Historical Ownership Register
+      match /ownershipHistory/{historyId} {
+        allow get: if isValidFlatId(flatId) && isValidId(historyId) && isCommitteeStaff();
+        allow list: if isValidFlatId(flatId) && isVerifiedUser();
+        allow create: if isValidFlatId(flatId)
+          && isValidId(historyId)
+          && isCommitteeStaff()
+          && exists(/databases/$(database)/documents/flats/$(flatId))
+          && isValidOwnershipHistory(incoming(), flatId, historyId)
+          && incoming().recordedByUid == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      // Committee-Only Historical Tenancy Register
+      match /tenancyHistory/{historyId} {
+        allow get: if isValidFlatId(flatId) && isValidId(historyId) && isCommitteeStaff();
+        allow list: if isValidFlatId(flatId) && isVerifiedUser();
+        allow create: if isValidFlatId(flatId)
+          && isValidId(historyId)
+          && isCommitteeStaff()
+          && exists(/databases/$(database)/documents/flats/$(flatId))
+          && isValidTenancyHistory(incoming(), flatId, historyId)
+          && incoming().recordedByUid == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
       }
     }
 
-    // 6. Monthly Maintenance Bills: /maintenanceBills/{billId}
+    // -------------------------------------------------------------------------
+    // Flexible Charge Schedules (/chargeSchedules/{scheduleId})
+    // -------------------------------------------------------------------------
+    match /chargeSchedules/{scheduleId} {
+      allow get: if isValidId(scheduleId) && isCommitteeStaff();
+      allow list: if isCommitteeMemberInResource();
+
+      allow create: if isValidId(scheduleId)
+        && isCommitteeStaff()
+        && isValidChargeSchedule(incoming(), scheduleId)
+        && incoming().status == 'draft'
+        && incoming().createdByUid == request.auth.uid
+        && incoming().approvedByUid == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(scheduleId) && (
+        (
+          // Approval with strict Maker != Checker enforcement (applies to App Owner too!)
+          canApprove()
+          && existing().status == 'draft'
+          && request.auth.uid != existing().createdByUid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvedByUid', 'approvedByName', 'updatedAt'])
+          && incoming().status == 'approved'
+          && incoming().approvedByUid == request.auth.uid
+          && isValidChargeSchedule(incoming(), scheduleId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          isAppOwner()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids', 'updatedAt'])
+          && isValidChargeSchedule(incoming(), scheduleId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Monthly Maintenance Bills (/maintenanceBills/{billId})
+    // -------------------------------------------------------------------------
     match /maintenanceBills/{billId} {
-      allow get: if isSignedIn() && isValidId(billId) && (
-        isCommitteeStaff() || (isApprovedMember() && existing().residentUid == request.auth.uid)
+      allow get: if isValidId(billId) && (
+        isCommitteeStaff()
+        || (isApprovedMember() && isLinkedResidentOnDoc(existing()))
       );
       allow list: if isCommitteeMemberInResource()
-        || (isVerifiedUser() && existing().residentUid == request.auth.uid);
-      allow create: if isVerifiedUser()
-        && isValidId(billId)
-        && isValidMaintenanceBill(incoming(), billId)
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && existsAfter(/databases/$(database)/documents/flats/$(incoming().flatId))
-        && isCommitteeStaff();
-      allow update: if isVerifiedUser()
-        && isValidId(billId)
-        && isValidMaintenanceBill(incoming(), billId)
-        && incoming().billId == existing().billId
-        && incoming().flatId == existing().flatId
-        && incoming().billingMonth == existing().billingMonth
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          // Tier 1: App Owner, Secretary, Treasurer can verify resident UTRs, update all bill fields, or sync committeeUids
-          (
-            canApprove()
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'ownerName', 'occupancyStatus', 'baseAmount', 'sinkingFund', 'nonOccupancyCharge',
-              'lateFee', 'totalAmount', 'amountPaid', 'status', 'dueDate', 'paymentMode',
-              'paymentRef', 'receiptNo', 'paidDate', 'residentUid', 'committeeUids', 'updatedAt'
-            ])
-          )
-          ||
-          // Tier 2: Accountant can record direct payments/adjustments on non-pending_verification bills
-          (
-            isCommitteeStaff()
-            && existing().status != 'pending_verification'
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'ownerName', 'occupancyStatus', 'baseAmount', 'sinkingFund', 'nonOccupancyCharge',
-              'lateFee', 'totalAmount', 'amountPaid', 'status', 'dueDate', 'paymentMode',
-              'paymentRef', 'receiptNo', 'paidDate', 'updatedAt'
-            ])
-          )
-          ||
-          // Tier 3: Approved flat resident submits NEW payment proof ONLY when unpaid/partial (cannot edit paid or already-submitted UTRs!)
-          (
-            isApprovedMember()
-            && existing().residentUid == request.auth.uid
-            && existing().status in ['unpaid', 'partial']
-            && incoming().status == 'pending_verification'
-            && incoming().paymentMode in ['UPI', 'Bank Transfer', 'Cheque']
-            && incoming().paymentRef.size() >= 4
-            && incoming().diff(existing()).affectedKeys().hasOnly(['paymentMode', 'paymentRef', 'status', 'updatedAt'])
-          )
-        );
-      // Only App Owner can delete arbitrary bills (e.g. reset); Secretary/Treasurer can only purge settled 'paid' archived bills
-      allow delete: if isVerifiedUser() && isValidId(billId) && (
-        isAppOwner() || (canApprove() && existing().status == 'paid')
-      );
-    }
+        || isLinkedResidentOnDoc(existing());
 
-    // 7. Society Expenses & Cash/Bank Fund Ledger: /expenses/{expenseId}
-    match /expenses/{expenseId} {
-      allow get: if isSignedIn() && isValidId(expenseId) && isCommitteeStaff();
-      allow list: if isCommitteeMemberInResource();
-      allow create: if isVerifiedUser()
-        && isValidId(expenseId)
-        && isValidExpense(incoming(), expenseId)
-        && incoming().recordedByUid == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff();
-      allow update: if isVerifiedUser()
-        && isValidId(expenseId)
-        && isValidExpense(incoming(), expenseId)
-        && incoming().expenseId == existing().expenseId
-        && incoming().recordedByUid == existing().recordedByUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
+      allow create: if isValidId(billId)
         && isCommitteeStaff()
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'date', 'billingMonth', 'category', 'title', 'vendorName',
-          'amount', 'paymentMode', 'voucherRef', 'notes', 'committeeUids', 'updatedAt'
-        ]);
-      allow delete: if isVerifiedUser() && isValidId(expenseId) && canApprove();
+        && isValidMaintenanceBill(incoming(), billId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(billId) && (
+        (
+          // Committee operational bill update (non-pending_verification) or committeeUids sync
+          isCommitteeStaff()
+          && existing().status != 'pending_verification'
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'ownerName', 'occupancyStatus', 'nonOccupancyCharge', 'lateFee', 'totalAmount',
+            'amountPaid', 'status', 'dueDate', 'paymentMode', 'paymentRef',
+            'receiptNo', 'paidDate', 'residentUid', 'residentUids', 'committeeUids', 'updatedAt'
+          ])
+          && isValidMaintenanceBill(incoming(), billId)
+          && incoming().billId == existing().billId
+          && incoming().flatId == existing().flatId
+          && incoming().billingMonth == existing().billingMonth
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          // Verifying or rejecting a pending_verification UTR claim requires Approver + Maker != Checker
+          canApprove()
+          && existing().status == 'pending_verification'
+          && request.auth.uid != existing().residentUid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'nonOccupancyCharge', 'lateFee', 'totalAmount', 'amountPaid', 'status',
+            'paymentMode', 'paymentRef', 'receiptNo', 'paidDate', 'committeeUids', 'updatedAt'
+          ])
+          && isValidMaintenanceBill(incoming(), billId)
+          && incoming().billId == existing().billId
+          && incoming().flatId == existing().flatId
+          && incoming().billingMonth == existing().billingMonth
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          // Resident submitting UTR proof on their own unpaid/partial bill (cannot alter amounts or mark paid)
+          isApprovedMember()
+          && isLinkedResidentOnDoc(existing())
+          && existing().status in ['unpaid', 'partial']
+          && incoming().diff(existing()).affectedKeys().hasOnly(['paymentMode', 'paymentRef', 'status', 'updatedAt'])
+          && incoming().status == 'pending_verification'
+          && incoming().paymentMode in ['UPI', 'Bank Transfer', 'Cheque']
+          && isValidString(incoming().paymentRef, 4, 80)
+          && isValidMaintenanceBill(incoming(), billId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+      );
+
+      allow delete: if false;
     }
 
-    // 8. Official Building Notices: /notices/{noticeId}
-    match /notices/{noticeId} {
-      allow get: if isSignedIn() && isValidId(noticeId) && (isCommitteeStaff() || isApprovedMember());
+    // -------------------------------------------------------------------------
+    // Independent Payment Transactions (/payments/{paymentId})
+    // -------------------------------------------------------------------------
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && (
+        isCommitteeStaff()
+        || (isApprovedMember() && isLinkedResidentOnDoc(existing()))
+      );
+      allow list: if isCommitteeMemberInResource()
+        || isLinkedResidentOnDoc(existing());
+
+      allow create: if isValidId(paymentId)
+        && (isCommitteeStaff() || isApprovedMember())
+        && isValidSocietyPayment(incoming(), paymentId)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().verificationStatus in ['submitted_unverified', 'pending_clearance']
+        && incoming().verifiedByUid == ''
+        && incoming().receiptId == ''
+        && incoming().journalEntryId == ''
+        && (isCommitteeStaff() || request.auth.uid in incoming().residentUids)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(paymentId) && (
+        (
+          // Financial Approver verifying/clearing or rejecting a pending payment: MANDATORY Maker != Checker
+          canApprove()
+          && existing().verificationStatus in ['submitted_unverified', 'pending_clearance']
+          && request.auth.uid != existing().createdByUid
+          && request.auth.uid != existing().payerUid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'verificationStatus', 'allocations', 'unallocatedAmount',
+            'verifiedByUid', 'verifiedByName', 'verifiedAtIso',
+            'rejectionOrBounceReason', 'receiptId', 'receiptNo', 'journalEntryId', 'updatedAt'
+          ])
+          && incoming().verificationStatus in ['verified_cleared', 'rejected']
+          && incoming().verifiedByUid == request.auth.uid
+          && isValidSocietyPayment(incoming(), paymentId)
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().amount == existing().amount
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          // Financial Approver bouncing a pending/cleared cheque or reversing a cleared payment
+          canApprove()
+          && existing().verificationStatus in ['pending_clearance', 'verified_cleared']
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'verificationStatus', 'rejectionOrBounceReason', 'reversalJournalEntryId', 'updatedAt'
+          ])
+          && incoming().verificationStatus in ['bounced', 'reversed']
+          && isValidString(incoming().rejectionOrBounceReason, 3, 300)
+          && isValidSocietyPayment(incoming(), paymentId)
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().amount == existing().amount
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          isAppOwner()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids', 'updatedAt'])
+          && isValidSocietyPayment(incoming(), paymentId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Immutable Sequential Payment Receipts (/receipts/{receiptId})
+    // -------------------------------------------------------------------------
+    match /receipts/{receiptId} {
+      allow get: if isValidId(receiptId) && (
+        isCommitteeStaff()
+        || (isApprovedMember() && isLinkedResidentOnDoc(existing()))
+      );
+      allow list: if isCommitteeMemberInResource()
+        || isLinkedResidentOnDoc(existing());
+
+      allow create: if isValidId(receiptId)
+        && canApprove()
+        && isValidPaymentReceipt(incoming(), receiptId)
+        && incoming().status == 'valid'
+        && incoming().issuedByUid == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if isValidId(receiptId) && (
+        (
+          // Only status transition valid -> cancelled_bounced with reason is permitted
+          canApprove()
+          && existing().status == 'valid'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelledReason'])
+          && incoming().status == 'cancelled_bounced'
+          && isValidString(incoming().cancelledReason, 3, 300)
+          && isValidPaymentReceipt(incoming(), receiptId)
+          && incoming().createdAt == existing().createdAt
+        )
+        ||
+        (
+          isAppOwner()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids'])
+          && isValidPaymentReceipt(incoming(), receiptId)
+          && incoming().createdAt == existing().createdAt
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Immutable Double-Entry General Ledger (/journalEntries/{entryId})
+    // -------------------------------------------------------------------------
+    match /journalEntries/{entryId} {
+      allow get: if isValidId(entryId) && isCommitteeStaff();
       allow list: if isCommitteeMemberInResource();
-      allow create: if isVerifiedUser()
-        && isValidId(noticeId)
+
+      allow create: if isValidId(entryId)
+        && isCommitteeStaff()
+        && isValidJournalEntry(incoming(), entryId)
+        && incoming().postedByUid == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      // Financial lines, debits, credits, dates, and descriptions are strictly immutable forever
+      allow update: if isValidId(entryId)
+        && isAppOwner()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids'])
+        && isValidJournalEntry(incoming(), entryId)
+        && incoming().createdAt == existing().createdAt;
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Society Expenses (/expenses/{expenseId}) — Approval Workflow & Reversal Only
+    // -------------------------------------------------------------------------
+    match /expenses/{expenseId} {
+      allow get: if isValidId(expenseId) && isCommitteeStaff();
+      allow list: if isCommitteeMemberInResource();
+
+      allow create: if isValidId(expenseId)
+        && isCommitteeStaff()
+        && isValidSocietyExpense(incoming(), expenseId)
+        && incoming().recordedByUid == request.auth.uid
+        && (!('status' in incoming()) || incoming().status in ['draft', 'submitted'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(expenseId) && (
+        (
+          // Creator submits their own draft for approval
+          isCommitteeStaff()
+          && existing().status == 'draft'
+          && request.auth.uid == existing().recordedByUid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && incoming().status == 'submitted'
+          && isValidSocietyExpense(incoming(), expenseId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          // Financial Approver approves or rejects a submitted expense: MANDATORY Maker != Checker
+          canApprove()
+          && existing().status == 'submitted'
+          && request.auth.uid != existing().recordedByUid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'approvedByUid', 'approvedByName', 'approvedAtIso', 'rejectionReason', 'updatedAt'
+          ])
+          && incoming().status in ['approved', 'rejected']
+          && incoming().approvedByUid == request.auth.uid
+          && isValidSocietyExpense(incoming(), expenseId)
+          && incoming().amount == existing().amount
+          && incoming().recordedByUid == existing().recordedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          // Committee staff (including Accountant) executes payment ONLY on an already-approved expense
+          isCommitteeStaff()
+          && existing().status == 'approved'
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'paidByUid', 'paidByName', 'paidAtIso', 'voucherRef', 'journalEntryId', 'updatedAt'
+          ])
+          && incoming().status == 'paid'
+          && incoming().paidByUid == request.auth.uid
+          && isValidSocietyExpense(incoming(), expenseId)
+          && incoming().amount == existing().amount
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          // Financial Approver reverses a paid expense via counter-journal (never deleted)
+          canApprove()
+          && (!('status' in existing()) || existing().status == 'paid')
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'reversalReason', 'reversalJournalEntryId', 'updatedAt'
+          ])
+          && incoming().status == 'reversed'
+          && isValidString(incoming().reversalReason, 3, 300)
+          && isValidSocietyExpense(incoming(), expenseId)
+          && incoming().amount == existing().amount
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          isAppOwner()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids', 'updatedAt'])
+          && isValidSocietyExpense(incoming(), expenseId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Immutable Audit Logs (/auditLogs/{logId})
+    // -------------------------------------------------------------------------
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isCommitteeStaff();
+      allow list: if isCommitteeMemberInResource();
+
+      allow create: if isValidId(logId)
+        && isCommitteeStaff()
+        && isValidAuditLog(incoming(), logId)
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if isValidId(logId)
+        && isAppOwner()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids'])
+        && isValidAuditLog(incoming(), logId)
+        && incoming().createdAt == existing().createdAt;
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Building Notices (/notices/{noticeId})
+    // -------------------------------------------------------------------------
+    match /notices/{noticeId} {
+      allow get: if isValidId(noticeId) && isCommitteeStaff();
+      allow list: if isCommitteeMemberInResource();
+
+      allow create: if isValidId(noticeId)
+        && isCommitteeStaff()
         && isValidNotice(incoming())
         && incoming().authorUid == request.auth.uid
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff();
-      allow update: if isVerifiedUser()
-        && isValidId(noticeId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(noticeId)
+        && isCommitteeStaff()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'category', 'pinned', 'committeeUids', 'updatedAt'])
         && isValidNotice(incoming())
         && incoming().authorUid == existing().authorUid
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && isCommitteeStaff()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'category', 'pinned', 'committeeUids', 'updatedAt']);
-      allow delete: if isVerifiedUser() && isValidId(noticeId) && isCommitteeStaff();
+        && incoming().updatedAt == request.time;
+
+      // Notice deletion strictly restricted to Governance Approvers (App Owner or Secretary)
+      allow delete: if isValidId(noticeId) && canApproveGovernance();
     }
 
-    // 9. Resident Facility Complaints / Helpdesk: /complaints/{complaintId}
-    // Resident submissions start as 'pending_approval' and residents CANNOT edit any existing complaint.
+    // -------------------------------------------------------------------------
+    // Maintenance Complaints (/complaints/{complaintId})
+    // -------------------------------------------------------------------------
     match /complaints/{complaintId} {
-      allow get: if isSignedIn() && isValidId(complaintId) && (
-        isCommitteeStaff() || (isApprovedMember() && existing().residentUid == request.auth.uid)
+      allow get: if isValidId(complaintId) && (
+        isCommitteeStaff()
+        || (isApprovedMember() && existing().residentUid == request.auth.uid)
       );
       allow list: if isCommitteeMemberInResource()
         || (isVerifiedUser() && existing().residentUid == request.auth.uid);
-      allow create: if isVerifiedUser()
-        && isValidId(complaintId)
+
+      allow create: if isValidId(complaintId)
         && isValidComplaint(incoming())
         && incoming().residentUid == request.auth.uid
         && incoming().adminRemarks == ''
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/flats/$(incoming().flatId))
         && (
           (isCommitteeStaff() && incoming().status == 'open')
-          || (
+          ||
+          (
             isApprovedMember()
             && incoming().status == 'pending_approval'
             && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.flatId == incoming().flatId
           )
         );
-      allow update: if isVerifiedUser()
-        && isValidId(complaintId)
-        && isValidComplaint(incoming())
-        && incoming().flatId == existing().flatId
-        && incoming().residentUid == existing().residentUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          // Tier 1: App Owner, Secretary, Treasurer can approve/reject pending_approval or update any ticket
-          (
-            canApprove()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminRemarks', 'committeeUids', 'updatedAt'])
-          )
-          ||
-          // Tier 2: Accountant can update already-approved tickets (cannot approve pending_approval)
-          (
-            isCommitteeStaff()
-            && existing().status in ['open', 'in_progress']
-            && incoming().status in ['open', 'in_progress', 'resolved']
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminRemarks', 'updatedAt'])
-          )
-        );
-      allow delete: if isVerifiedUser() && isValidId(complaintId) && canApprove();
+
+      allow update: if isValidId(complaintId) && (
+        (
+          canApprove()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminRemarks', 'committeeUids', 'updatedAt'])
+          && isValidComplaint(incoming())
+          && incoming().flatId == existing().flatId
+          && incoming().residentUid == existing().residentUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          isCommitteeStaff()
+          && existing().status in ['open', 'in_progress', 'resolved']
+          && incoming().status in ['open', 'in_progress', 'resolved']
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminRemarks', 'committeeUids', 'updatedAt'])
+          && isValidComplaint(incoming())
+          && incoming().flatId == existing().flatId
+          && incoming().residentUid == existing().residentUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          isApprovedMember()
+          && existing().residentUid == request.auth.uid
+          && existing().status in ['pending_approval', 'open']
+          && incoming().diff(existing()).affectedKeys().hasOnly(['description', 'updatedAt'])
+          && isValidComplaint(incoming())
+          && incoming().status == existing().status
+          && incoming().adminRemarks == existing().adminRemarks
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+      );
+
+      allow delete: if false;
     }
 
-    // 10. Resident Flat/Record Change Requests: /changeRequests/{requestId}
-    // Residents can ONLY create new requests (status == 'pending_approval'); zero edit/delete by residents.
+    // -------------------------------------------------------------------------
+    // Resident Change Requests (/changeRequests/{requestId})
+    // -------------------------------------------------------------------------
     match /changeRequests/{requestId} {
-      allow get: if isSignedIn() && isValidId(requestId) && (
-        isCommitteeStaff() || (isApprovedMember() && existing().residentUid == request.auth.uid)
+      allow get: if isValidId(requestId) && (
+        isCommitteeStaff()
+        || (isApprovedMember() && existing().residentUid == request.auth.uid)
       );
       allow list: if isCommitteeMemberInResource()
         || (isVerifiedUser() && existing().residentUid == request.auth.uid);
-      allow create: if isVerifiedUser()
-        && isValidId(requestId)
+
+      allow create: if isValidId(requestId)
+        && isApprovedMember()
         && isValidChangeRequest(incoming(), requestId)
         && incoming().residentUid == request.auth.uid
+        && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.flatId == incoming().flatId
         && incoming().status == 'pending_approval'
         && incoming().reviewedByUid == ''
         && incoming().reviewedByName == ''
         && incoming().reviewNote == ''
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/flats/$(incoming().flatId))
-        && isApprovedMember()
-        && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.flatId == incoming().flatId;
-      allow update: if isVerifiedUser()
-        && isValidId(requestId)
-        && isValidChangeRequest(incoming(), requestId)
-        && incoming().requestId == existing().requestId
-        && incoming().flatId == existing().flatId
-        && incoming().residentUid == existing().residentUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          // Tier 1: App Owner can sync committeeUids or override terminal state if needed
-          (
-            isAppOwner()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'reviewNote', 'committeeUids', 'updatedAt'])
-          )
-          ||
-          // Tier 2: Secretary / Treasurer approves or rejects pending_approval requests (Terminal state locked!)
-          (
-            canApprove()
-            && existing().status == 'pending_approval'
-            && incoming().status in ['approved', 'rejected']
-            && incoming().reviewedByUid == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedByName', 'reviewNote', 'updatedAt'])
-          )
-        );
-      allow delete: if isVerifiedUser() && isValidId(requestId) && isAppOwner();
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(requestId) && (
+        (
+          // Strict Maker != Checker: cannot approve your own flat change request
+          canApprove()
+          && existing().status == 'pending_approval'
+          && request.auth.uid != existing().residentUid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'reviewedByUid', 'reviewedByName', 'reviewNote', 'committeeUids', 'updatedAt'
+          ])
+          && incoming().status in ['approved', 'rejected']
+          && incoming().reviewedByUid == request.auth.uid
+          && isValidChangeRequest(incoming(), requestId)
+          && incoming().requestId == existing().requestId
+          && incoming().flatId == existing().flatId
+          && incoming().residentUid == existing().residentUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          isAppOwner()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids', 'updatedAt'])
+          && isValidChangeRequest(incoming(), requestId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+      );
+
+      allow delete: if false;
     }
 
-    // 11. Society Archive Audit Log: /archives/{archiveId}
+    // -------------------------------------------------------------------------
+    // Non-Destructive Fiscal Period Snapshots (/archives/{archiveId})
+    // -------------------------------------------------------------------------
     match /archives/{archiveId} {
-      allow get: if isSignedIn() && isValidId(archiveId) && isCommitteeStaff();
+      allow get: if isValidId(archiveId) && isCommitteeStaff();
       allow list: if isCommitteeMemberInResource();
-      allow create: if isVerifiedUser()
-        && isValidId(archiveId)
+
+      // Always non-destructive (purged == false)
+      allow create: if isValidId(archiveId)
+        && canApprove()
         && isValidArchiveRecord(incoming(), archiveId)
+        && incoming().purged == false
         && incoming().archivedByUid == request.auth.uid
-        && incoming().createdAt == request.time
-        && (
-          (incoming().purged == false && isCommitteeStaff())
-          || (incoming().purged == true && canApprove())
-        );
-      allow update: if isVerifiedUser()
-        && isValidId(archiveId)
-        && isValidArchiveRecord(incoming(), archiveId)
-        && incoming().archiveId == existing().archiveId
-        && incoming().archivedByUid == existing().archivedByUid
-        && incoming().createdAt == existing().createdAt
+        && incoming().createdAt == request.time;
+
+      allow update: if isValidId(archiveId)
         && isAppOwner()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids']);
-      allow delete: if isVerifiedUser() && isValidId(archiveId) && isAppOwner();
+        && incoming().diff(existing()).affectedKeys().hasOnly(['committeeUids'])
+        && isValidArchiveRecord(incoming(), archiveId)
+        && incoming().createdAt == existing().createdAt;
+
+      allow delete: if false;
     }
   }
 }

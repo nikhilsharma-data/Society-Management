@@ -21,12 +21,20 @@ import {
   type ChangeRequestType,
   type Flat,
   type FlatPrivateContacts,
+  type JournalEntry,
   type MaintenanceBill,
   type OccupancyStatus,
+  type OwnershipHistoryRecord,
   type SocietyExpense,
+  type SocietyPayment,
+  type TenancyHistoryRecord,
 } from '../types/society';
 import {
+  addFlatOwnershipHistory,
+  addFlatTenancyHistory,
+  fetchFlatOwnershipHistory,
   fetchFlatPrivateContacts,
+  fetchFlatTenancyHistory,
   saveFlatDetailsAdmin,
   submitResidentChangeRequest,
 } from '../lib/societyService';
@@ -42,6 +50,8 @@ interface FlatDetailSheetProps {
   allFlats: Flat[];
   allBills: MaintenanceBill[];
   allExpenses: SocietyExpense[];
+  allPayments?: SocietyPayment[];
+  allJournals?: JournalEntry[];
   config: BuildingConfig | null;
   currentMonth: string;
   isAdmin: boolean;
@@ -75,6 +85,8 @@ export const FlatDetailSheet: React.FC<FlatDetailSheetProps> = ({
   allFlats,
   allBills,
   allExpenses,
+  allPayments = [],
+  allJournals = [],
   config,
   currentMonth,
   isAdmin,
@@ -92,6 +104,8 @@ export const FlatDetailSheet: React.FC<FlatDetailSheetProps> = ({
   const [bhkType, setBhkType] = useState<BhkType>(flat.bhkType === '1 BHK' ? '1 BHK' : '2 BHK');
   const [areaSqFt, setAreaSqFt] = useState<number>(flat.areaSqFt);
   const [ownerName, setOwnerName] = useState(flat.ownerName);
+  const [jointOwnersText, setJointOwnersText] = useState((flat.jointOwnerNames || []).join(', '));
+  const [nocExempt, setNocExempt] = useState(Boolean(flat.nocExempt));
   const [tenantName, setTenantName] = useState(flat.tenantName);
   const [parkingSlot, setParkingSlot] = useState(flat.parkingSlot);
   const [monthlyMaintenance, setMonthlyMaintenance] = useState<number>(flat.monthlyMaintenance);
@@ -102,6 +116,17 @@ export const FlatDetailSheet: React.FC<FlatDetailSheetProps> = ({
   const [loadingContacts, setLoadingContacts] = useState(isAdmin);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  // Committee-only Ownership & Tenancy History state
+  const [ownershipHistory, setOwnershipHistory] = useState<OwnershipHistoryRecord[]>([]);
+  const [tenancyHistory, setTenancyHistory] = useState<TenancyHistoryRecord[]>([]);
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [histOwnerName, setHistOwnerName] = useState('');
+  const [histShareCert, setHistShareCert] = useState('');
+  const [histFromDate, setHistFromDate] = useState('');
+  const [histTenantName, setHistTenantName] = useState('');
+  const [histLeaseStart, setHistLeaseStart] = useState('');
+  const [histLeaseEnd, setHistLeaseEnd] = useState('');
 
   // Resident approval-gated Change Request form state
   const [reqType, setReqType] = useState<ChangeRequestType>('vehicle_update');
@@ -124,18 +149,28 @@ export const FlatDetailSheet: React.FC<FlatDetailSheetProps> = ({
     (a, b) => (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0)
   );
 
+  const linkedAccountCount = Array.from(
+    new Set([...(flat.residentUids || []), ...(flat.residentUid ? [flat.residentUid] : [])].filter(Boolean))
+  ).length;
+
   useEffect(() => {
-    // Private PII contacts are strictly restricted to Managing Committee & Accounting staff.
+    // Private PII contacts & history are strictly restricted to Managing Committee & Accounting staff.
     if (!isAdmin) {
       setLoadingContacts(false);
       setContacts(EMPTY_CONTACTS(flat.flatNumber));
+      setOwnershipHistory([]);
+      setTenancyHistory([]);
       return;
     }
 
     let active = true;
     setLoadingContacts(true);
-    fetchFlatPrivateContacts(flat.flatNumber)
-      .then((data) => {
+    Promise.all([
+      fetchFlatPrivateContacts(flat.flatNumber),
+      fetchFlatOwnershipHistory(flat.flatNumber).catch(() => [] as OwnershipHistoryRecord[]),
+      fetchFlatTenancyHistory(flat.flatNumber).catch(() => [] as TenancyHistoryRecord[]),
+    ])
+      .then(([data, ownHist, tenHist]) => {
         if (!active) return;
         if (data) {
           const { updatedAt: _u, ...rest } = data;
@@ -143,6 +178,8 @@ export const FlatDetailSheet: React.FC<FlatDetailSheetProps> = ({
         } else {
           setContacts(EMPTY_CONTACTS(flat.flatNumber));
         }
+        setOwnershipHistory(ownHist);
+        setTenancyHistory(tenHist);
       })
       .finally(() => {
         if (active) setLoadingContacts(false);
@@ -164,6 +201,12 @@ export const FlatDetailSheet: React.FC<FlatDetailSheetProps> = ({
       .filter(Boolean)
       .slice(0, 4);
 
+    const parsedJointOwners = jointOwnersText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 4);
+
     try {
       await saveFlatDetailsAdmin(
         {
@@ -172,6 +215,8 @@ export const FlatDetailSheet: React.FC<FlatDetailSheetProps> = ({
           areaSqFt,
           occupancyStatus,
           ownerName,
+          jointOwnerNames: parsedJointOwners,
+          nocExempt,
           tenantName,
           parkingSlot,
           vehicleNumbers: parsedVehicles,
@@ -182,12 +227,62 @@ export const FlatDetailSheet: React.FC<FlatDetailSheetProps> = ({
         allBills,
         allExpenses,
         config,
-        currentMonth
+        currentMonth,
+        allPayments,
+        allJournals
       );
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 2500);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleAddOwnershipRecord = async () => {
+    if (!isAdmin || !histOwnerName.trim()) return;
+    setHistoryBusy(true);
+    try {
+      await addFlatOwnershipHistory(flat.flatNumber, {
+        ownerName: histOwnerName,
+        jointOwnerNames: [],
+        fromDate: histFromDate,
+        toDate: '',
+        shareCertificateNo: histShareCert,
+        notes: 'Recorded via Flat Register',
+        recordedByUid: userUid,
+        recordedByName: userName,
+      });
+      setHistOwnerName('');
+      setHistShareCert('');
+      setHistFromDate('');
+      const refreshed = await fetchFlatOwnershipHistory(flat.flatNumber).catch(() => []);
+      setOwnershipHistory(refreshed);
+    } finally {
+      setHistoryBusy(false);
+    }
+  };
+
+  const handleAddTenancyRecord = async () => {
+    if (!isAdmin || !histTenantName.trim()) return;
+    setHistoryBusy(true);
+    try {
+      await addFlatTenancyHistory(flat.flatNumber, {
+        tenantName: histTenantName,
+        leaseStart: histLeaseStart,
+        leaseEnd: histLeaseEnd,
+        monthlyRent: contacts.monthlyRent || 0,
+        policeVerified: contacts.policeVerified,
+        notes: 'Archived tenancy record',
+        recordedByUid: userUid,
+        recordedByName: userName,
+      });
+      setHistTenantName('');
+      setHistLeaseStart('');
+      setHistLeaseEnd('');
+      const refreshed = await fetchFlatTenancyHistory(flat.flatNumber).catch(() => []);
+      setTenancyHistory(refreshed);
+    } finally {
+      setHistoryBusy(false);
     }
   };
 
@@ -336,6 +431,38 @@ export const FlatDetailSheet: React.FC<FlatDetailSheetProps> = ({
                     className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm text-slate-900 disabled:bg-slate-50"
                   />
                 </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs text-slate-600 mb-1">
+                    Joint Owner(s) (comma-separated, optional)
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!isAdmin}
+                    maxLength={240}
+                    value={jointOwnersText}
+                    onChange={(e) => setJointOwnersText(e.target.value)}
+                    placeholder="e.g., Sunita Sharma, Rajesh Sharma"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm text-slate-900 disabled:bg-slate-50"
+                  />
+                </div>
+                {isAdmin && (
+                  <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/80 text-xs text-slate-700">
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={nocExempt}
+                        onChange={(e) => setNocExempt(e.target.checked)}
+                        className="w-4 h-4 accent-[#0F4C45]"
+                      />
+                      <span>
+                        NOC Exempt (family / blood-relative / resolution exemption)
+                      </span>
+                    </label>
+                    <span className="font-mono text-[11px] text-slate-500">
+                      Linked App Accounts: {linkedAccountCount}
+                    </span>
+                  </div>
+                )}
                 {isAdmin && (
                   <>
                     <div>
@@ -613,6 +740,121 @@ export const FlatDetailSheet: React.FC<FlatDetailSheetProps> = ({
               )}
             </div>
           </form>
+
+          {/* Committee-Only Historical Ownership & Tenancy Register (Preserves Earlier Records) */}
+          {isAdmin && (
+            <div className="space-y-4 pt-4 border-t border-slate-100">
+              <h3 className="font-display text-sm font-bold text-slate-900">
+                Historical Ownership & Tenancy Register
+              </h3>
+              <div className="grid grid-cols-1 gap-3">
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2.5">
+                  <p className="text-xs font-semibold text-slate-800">
+                    Past / Recorded Ownership ({ownershipHistory.length})
+                  </p>
+                  {ownershipHistory.length > 0 && (
+                    <div className="space-y-1.5">
+                      {ownershipHistory.slice(0, 4).map((rec) => (
+                        <div
+                          key={rec.historyId}
+                          className="text-xs bg-white border border-slate-200/70 rounded-lg px-3 py-2 flex items-center justify-between gap-2"
+                        >
+                          <span className="font-medium text-slate-900">{rec.ownerName}</span>
+                          <span className="font-mono text-[11px] text-slate-500">
+                            {rec.shareCertificateNo ? `Cert ${rec.shareCertificateNo} · ` : ''}
+                            {rec.fromDate || '—'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={histOwnerName}
+                      onChange={(e) => setHistOwnerName(e.target.value)}
+                      placeholder="Owner name"
+                      className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900"
+                    />
+                    <input
+                      type="text"
+                      maxLength={40}
+                      value={histShareCert}
+                      onChange={(e) => setHistShareCert(e.target.value)}
+                      placeholder="Share Cert No"
+                      className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-mono text-slate-900"
+                    />
+                    <input
+                      type="date"
+                      value={histFromDate}
+                      onChange={(e) => setHistFromDate(e.target.value)}
+                      className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={historyBusy || !histOwnerName.trim()}
+                    onClick={handleAddOwnershipRecord}
+                    className="min-h-[36px] px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+                  >
+                    + Append Ownership Record
+                  </button>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2.5">
+                  <p className="text-xs font-semibold text-slate-800">
+                    Past / Recorded Tenancies ({tenancyHistory.length})
+                  </p>
+                  {tenancyHistory.length > 0 && (
+                    <div className="space-y-1.5">
+                      {tenancyHistory.slice(0, 4).map((rec) => (
+                        <div
+                          key={rec.historyId}
+                          className="text-xs bg-white border border-slate-200/70 rounded-lg px-3 py-2 flex items-center justify-between gap-2"
+                        >
+                          <span className="font-medium text-slate-900">{rec.tenantName}</span>
+                          <span className="font-mono text-[11px] text-slate-500">
+                            {rec.leaseStart || '—'} → {rec.leaseEnd || '—'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={histTenantName}
+                      onChange={(e) => setHistTenantName(e.target.value)}
+                      placeholder="Tenant name"
+                      className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900"
+                    />
+                    <input
+                      type="date"
+                      value={histLeaseStart}
+                      onChange={(e) => setHistLeaseStart(e.target.value)}
+                      className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900"
+                    />
+                    <input
+                      type="date"
+                      value={histLeaseEnd}
+                      onChange={(e) => setHistLeaseEnd(e.target.value)}
+                      className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={historyBusy || !histTenantName.trim()}
+                    onClick={handleAddTenancyRecord}
+                    className="min-h-[36px] px-3 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+                  >
+                    + Append Tenancy Record
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Resident New Record / Change Request Submission (Requires Secretary/Treasurer Approval) */}
           {!isAdmin && (

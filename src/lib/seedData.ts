@@ -101,6 +101,9 @@ async function commitDeleteRefsInChunks(
   }
 }
 
+export const ALLOW_DEV_DESTRUCTIVE_RESET =
+  Boolean(import.meta.env.DEV) && import.meta.env.VITE_ALLOW_DEV_RESET === 'true';
+
 export async function wipeLegacySocietyData(params: {
   existingFlats: Flat[];
   existingBills: MaintenanceBill[];
@@ -110,6 +113,11 @@ export async function wipeLegacySocietyData(params: {
   existingChangeRequests?: ChangeRequest[];
   existingArchives?: ArchiveRecord[];
 }): Promise<void> {
+  if (!ALLOW_DEV_DESTRUCTIVE_RESET) {
+    throw new Error(
+      'Destructive reset is disabled in production to protect society financial records and audit history.'
+    );
+  }
   const flatContactRefs = params.existingFlats.map((f) =>
     doc(db, 'flats', f.flatNumber, 'private', 'contacts')
   );
@@ -147,6 +155,11 @@ export async function clearDummyDataAndStartFresh(params: {
   existingArchives: ArchiveRecord[];
   approvedMembers: BuildingMember[];
 }): Promise<void> {
+  if (!ALLOW_DEV_DESTRUCTIVE_RESET) {
+    throw new Error(
+      'Clear Dummy Data & Reset is permanently disabled in production builds. Use a separate development Firebase project for test resets.'
+    );
+  }
   // 1. Permanently delete all existing bills, expenses, notices, complaints, change requests, archives, and old flats/contacts
   await wipeLegacySocietyData({
     existingFlats: params.existingFlats,
@@ -369,6 +382,40 @@ export async function initializeSaiMansarovarSociety(
   await commitSetOpsInChunks(
     [
       {
+        ref: doc(db, 'building', 'publicConfig'),
+        data: {
+          buildingName: configData.buildingName,
+          address: configData.address,
+          registrationNo: configData.registrationNo,
+          totalFlats: 56,
+          upiId: configData.upiId,
+          upiPayeeName: configData.buildingName,
+          publicPaymentInstructions: 'Pay via UPI and submit UTR in My Bills for verification.',
+          allowBankTransferDisplay: false,
+          updatedAt: serverTimestamp(),
+        },
+      },
+      {
+        ref: doc(db, 'building', 'privateConfig'),
+        data: {
+          bankName: configData.bankName,
+          accountNumber: configData.accountNumber,
+          ifscCode: configData.ifscCode,
+          secretaryName: configData.secretaryName,
+          treasurerName: '',
+          defaultMaintenanceAmount: configData.defaultMaintenanceAmount,
+          sinkingFundAmount: configData.sinkingFundAmount,
+          repairFundAmount: 0,
+          applyNonOccupancyCharge: configData.applyNonOccupancyCharge,
+          nonOccupancyPercent: configData.nonOccupancyPercent,
+          openingBankBalance: configData.openingBankBalance,
+          openingCashBalance: configData.openingCashBalance,
+          initialized: true,
+          committeeUids,
+          updatedAt: serverTimestamp(),
+        },
+      },
+      {
         ref: doc(db, 'building', 'config'),
         data: { ...configData, updatedAt: serverTimestamp() },
       },
@@ -378,7 +425,7 @@ export async function initializeSaiMansarovarSociety(
       },
     ],
     'building/config',
-    2
+    4
   );
 
   // Build all 56 Flats: Wing A1 (A1-101..A1-704) & Wing A2 (A2-101..A2-704)
@@ -425,11 +472,14 @@ export async function initializeSaiMansarovarSociety(
       areaSqFt,
       occupancyStatus,
       ownerName,
+      jointOwnerNames: [],
       tenantName,
       parkingSlot,
       vehicleNumbers,
       monthlyMaintenance,
+      nocExempt: false,
       residentUid: '',
+      residentUids: [],
       committeeUids,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -675,8 +725,19 @@ export async function initializeSaiMansarovarSociety(
       paymentMode: e.paymentMode,
       voucherRef: e.voucherRef,
       notes: e.notes,
+      status: 'submitted' as const,
       recordedByUid: adminUid,
       recordedByName: adminName.slice(0, 80) || 'Treasurer',
+      approvedByUid: '',
+      approvedByName: '',
+      approvedAtIso: '',
+      paidByUid: '',
+      paidByName: '',
+      paidAtIso: '',
+      rejectionReason: '',
+      reversalReason: '',
+      journalEntryId: '',
+      reversalJournalEntryId: '',
       committeeUids,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
