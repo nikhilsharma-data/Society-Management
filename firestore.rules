@@ -54,9 +54,15 @@ service cloud.firestore {
       return list is list && list.size() <= 6 && (list.size() == 0 || (list[0] is string && list[0].size() <= 128));
     }
 
-    // Role 1: App Owner (Super Admin) — manages committee roles, still subject to Maker != Checker
+    // Role 1: App Owner (Super Admin) — bootstrapped email or explicit /admins/{uid} app_owner record
     function isAppOwner() {
-      return isVerifiedUser() && request.auth.token.email == 'nikhilsharma9653341@gmail.com';
+      return isVerifiedUser() && (
+        request.auth.token.email == 'nikhilsharma9653341@gmail.com'
+        || (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+          && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'app_owner'
+        )
+      );
     }
 
     // Roles 1–4: Active Committee Staff (live-checked against /admins/{uid} for immediate revocation)
@@ -66,7 +72,7 @@ service cloud.firestore {
       );
     }
 
-    // Financial & Operational Approvers: App Owner, Secretary, Treasurer (Accountants excluded)
+    // Shared Approvers (App Owner, Secretary, or Treasurer — Accountants excluded)
     function canApprove() {
       return isAppOwner() || (
         isVerifiedUser()
@@ -75,7 +81,16 @@ service cloud.firestore {
       );
     }
 
-    // Governance Approvers: App Owner or Secretary (notice deletion, governance actions)
+    // Financial Approvers: App Owner or Treasurer (payments, receipts, expenses, charge schedules, privateConfig, archives)
+    function canApproveFinance() {
+      return isAppOwner() || (
+        isVerifiedUser()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'treasurer'
+      );
+    }
+
+    // Governance Approvers: App Owner or Secretary (members, access requests, change requests, publicConfig, notices, complaints)
     function canApproveGovernance() {
       return isAppOwner() || (
         isVerifiedUser()
@@ -99,10 +114,11 @@ service cloud.firestore {
       );
     }
 
-    // Pillar 8 Cost-Optimization: zero get()/exists() in list rules
+    // Pillar 8 + Live Revocation: request-constant /admins/{uid} check guarantees revoked committee
+    // staff immediately lose allow list access even if stale committeeUids[] remain on older documents.
     function isCommitteeMemberInResource() {
       return isAppOwner() || (
-        isVerifiedUser() && request.auth.uid in existing().committeeUids
+        isCommitteeStaff() && request.auth.uid in existing().committeeUids
       );
     }
 
@@ -144,6 +160,7 @@ service cloud.firestore {
         'defaultMaintenanceAmount', 'sinkingFundAmount', 'repairFundAmount',
         'applyNonOccupancyCharge', 'nonOccupancyPercent',
         'openingBankBalance', 'openingCashBalance',
+        'openingBalanceLockedAt', 'openingBalanceLockedByUid',
         'initialized', 'committeeUids', 'updatedAt'
       ])
       && isValidString(data.bankName, 0, 100)
@@ -158,8 +175,33 @@ service cloud.firestore {
       && data.nonOccupancyPercent is number && data.nonOccupancyPercent >= 0 && data.nonOccupancyPercent <= 10
       && data.openingBankBalance is number && data.openingBankBalance >= -100000000 && data.openingBankBalance <= 500000000
       && data.openingCashBalance is number && data.openingCashBalance >= -10000000 && data.openingCashBalance <= 50000000
+      && (!('openingBalanceLockedAt' in data) || isValidString(data.openingBalanceLockedAt, 0, 40))
+      && (!('openingBalanceLockedByUid' in data) || isValidString(data.openingBalanceLockedByUid, 0, 128))
       && data.initialized is bool
       && isValidCommitteeList(data.committeeUids)
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidReceiptCounter(data, counterId) {
+      return data.keys().hasAll(['counterId', 'fyTag', 'lastSeq', 'updatedAt'])
+      && data.keys().hasOnly(['counterId', 'fyTag', 'lastSeq', 'updatedAt'])
+      && data.counterId == counterId
+      && isValidId(data.counterId)
+      && isValidString(data.fyTag, 4, 16)
+      && data.lastSeq is int && data.lastSeq >= 1 && data.lastSeq <= 999999
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentRefLock(data, refKey) {
+      return data.keys().hasAll(['refKey', 'paymentId', 'flatId', 'status', 'createdByUid', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['refKey', 'paymentId', 'flatId', 'status', 'createdByUid', 'createdAt', 'updatedAt'])
+      && data.refKey == refKey
+      && isValidId(data.refKey)
+      && isValidId(data.paymentId)
+      && isValidFlatId(data.flatId)
+      && data.status in ['active', 'released']
+      && isValidId(data.createdByUid)
+      && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
 
@@ -589,7 +631,7 @@ service cloud.firestore {
       && isValidId(data.entryId)
       && isValidString(data.entryDate, 8, 20)
       && isValidMonth(data.billingMonth)
-      && data.entryType in ['opening_balance', 'payment_verified', 'payment_reversal', 'expense_paid', 'expense_reversal', 'adjustment']
+      && data.entryType in ['opening_balance', 'bill_generated', 'payment_verified', 'payment_reversal', 'expense_paid', 'expense_reversal', 'adjustment']
       && data.referenceType in ['payment', 'expense', 'config', 'bill']
       && isValidString(data.referenceId, 1, 64)
       && isValidString(data.description, 1, 240)
@@ -789,7 +831,7 @@ service cloud.firestore {
     match /building/publicConfig {
       allow get: if isCommitteeStaff() || isApprovedMember();
       allow list: if false;
-      allow create, update: if canApprove()
+      allow create, update: if canApproveGovernance()
         && isValidBuildingPublicConfig(incoming())
         && incoming().updatedAt == request.time;
       allow delete: if false;
@@ -797,14 +839,24 @@ service cloud.firestore {
 
     match /building/privateConfig {
       // Strictly Committee-Only: residents can NEVER read bank account, IFSC, or operational config
+      // Finance Approvers (Treasurer / App Owner) manage private bank/opening config; opening balances lock permanently once openingBalanceLockedAt is set.
       allow get: if isCommitteeStaff();
       allow list: if false;
-      allow create: if canApprove()
+      allow create: if canApproveFinance()
         && isValidBuildingPrivateConfig(incoming())
         && incoming().updatedAt == request.time;
       allow update: if (
-        canApprove()
+        canApproveFinance()
         && isValidBuildingPrivateConfig(incoming())
+        && (
+          !('openingBalanceLockedAt' in existing())
+          || existing().openingBalanceLockedAt == ''
+          || (
+            incoming().openingBankBalance == existing().openingBankBalance
+            && incoming().openingCashBalance == existing().openingCashBalance
+            && incoming().openingBalanceLockedAt == existing().openingBalanceLockedAt
+          )
+        )
         && incoming().updatedAt == request.time
       ) || (
         isAppOwner()
@@ -815,15 +867,75 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Atomic Receipt Sequence Counters (/counters/{counterId}) — strictly monotonic
+    match /counters/{counterId} {
+      allow get: if isValidId(counterId) && isCommitteeStaff();
+      allow list: if false;
+      allow create: if isValidId(counterId)
+        && canApproveFinance()
+        && isValidReceiptCounter(incoming(), counterId)
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(counterId)
+        && canApproveFinance()
+        && isValidReceiptCounter(incoming(), counterId)
+        && incoming().fyTag == existing().fyTag
+        && incoming().lastSeq == existing().lastSeq + 1
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Server-Enforced UTR / Cheque Reference Uniqueness Locks (/paymentRefs/{refKey})
+    match /paymentRefs/{refKey} {
+      allow get: if isValidId(refKey) && (isCommitteeStaff() || isApprovedMember());
+      allow list: if false;
+      allow create: if isValidId(refKey)
+        && (isCommitteeStaff() || isApprovedMember())
+        && isValidPaymentRefLock(incoming(), refKey)
+        && incoming().status == 'active'
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/payments/$(incoming().paymentId));
+      allow update: if isValidId(refKey) && (
+        (
+          // Finance Approver releases a lock when rejecting/bouncing/reversing the linked payment
+          canApproveFinance()
+          && existing().status == 'active'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          && incoming().status == 'released'
+          && isValidPaymentRefLock(incoming(), refKey)
+          && incoming().paymentId == existing().paymentId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/payments/$(existing().paymentId))
+          && getAfter(/databases/$(database)/documents/payments/$(existing().paymentId)).data.verificationStatus in ['rejected', 'bounced', 'reversed']
+        )
+        ||
+        (
+          // Resubmitting a previously released UTR/reference for a new payment
+          (isCommitteeStaff() || isApprovedMember())
+          && existing().status == 'released'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['paymentId', 'flatId', 'status', 'createdByUid', 'updatedAt'])
+          && incoming().status == 'active'
+          && incoming().createdByUid == request.auth.uid
+          && isValidPaymentRefLock(incoming(), refKey)
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/payments/$(incoming().paymentId))
+        )
+      );
+      allow delete: if false;
+    }
+
     match /building/config {
       // Legacy compatibility doc strictly Committee-Only (never readable by residents)
       allow get: if isCommitteeStaff();
       allow list: if false;
-      allow create: if canApprove()
+      allow create: if canApproveFinance()
         && isValidBuildingConfig(incoming())
         && incoming().updatedAt == request.time;
       allow update: if (
-        canApprove()
+        canApproveFinance()
         && isValidBuildingConfig(incoming())
         && incoming().updatedAt == request.time
       ) || (
@@ -863,7 +975,7 @@ service cloud.firestore {
     }
 
     match /building/routing {
-      allow get: if isVerifiedUser();
+      allow get: if isCommitteeStaff();
       allow list: if false;
       allow create, update: if canApprove()
         && isValidBuildingRouting(incoming())
@@ -896,12 +1008,12 @@ service cloud.firestore {
       allow get: if isValidId(uid) && (isCommitteeStaff() || (isVerifiedUser() && request.auth.uid == uid));
       allow list: if isCommitteeMemberInResource();
       allow create: if isValidId(uid)
-        && canApprove()
+        && canApproveGovernance()
         && isValidBuildingMember(incoming(), uid)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(uid)
-        && canApprove()
+        && canApproveGovernance()
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'flatId', 'memberType', 'status', 'committeeUids', 'updatedAt'])
         && isValidBuildingMember(incoming(), uid)
         && incoming().uid == existing().uid
@@ -915,7 +1027,7 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     match /accessRequests/{uid} {
       allow get: if isValidId(uid) && (isCommitteeStaff() || (isVerifiedUser() && request.auth.uid == uid));
-      allow list: if isCommitteeMemberInResource();
+      allow list: if isCommitteeStaff();
 
       allow create: if isValidId(uid)
         && isVerifiedUser()
@@ -923,12 +1035,13 @@ service cloud.firestore {
         && isValidAccessRequest(incoming(), uid)
         && incoming().email == request.auth.token.email
         && incoming().status == 'pending'
+        && incoming().committeeUids.size() == 0
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
       allow update: if isValidId(uid) && (
         (
-          canApprove()
+          canApproveGovernance()
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'committeeUids', 'updatedAt'])
           && isValidAccessRequest(incoming(), uid)
           && incoming().uid == existing().uid
@@ -961,7 +1074,7 @@ service cloud.firestore {
         || (isApprovedMember() && isLinkedResidentOnDoc(existing()))
       );
       allow list: if isCommitteeMemberInResource()
-        || isLinkedResidentOnDoc(existing());
+        || (isApprovedMember() && isLinkedResidentOnDoc(existing()));
 
       allow create: if isValidFlatId(flatId)
         && isCommitteeStaff()
@@ -1052,8 +1165,8 @@ service cloud.firestore {
 
       allow update: if isValidId(scheduleId) && (
         (
-          // Approval with strict Maker != Checker enforcement (applies to App Owner too!)
-          canApprove()
+          // Approval with strict Maker != Checker enforcement (Finance Approvers: Treasurer / App Owner)
+          canApproveFinance()
           && existing().status == 'draft'
           && request.auth.uid != existing().createdByUid
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvedByUid', 'approvedByName', 'updatedAt'])
@@ -1085,7 +1198,7 @@ service cloud.firestore {
         || (isApprovedMember() && isLinkedResidentOnDoc(existing()))
       );
       allow list: if isCommitteeMemberInResource()
-        || isLinkedResidentOnDoc(existing());
+        || (isApprovedMember() && isLinkedResidentOnDoc(existing()));
 
       allow create: if isValidId(billId)
         && isCommitteeStaff()
@@ -1109,8 +1222,8 @@ service cloud.firestore {
         )
         ||
         (
-          // Verified payment allocation onto unpaid/partial bills (Approvers only; paid bills locked)
-          canApprove()
+          // Verified payment allocation onto unpaid/partial bills (Finance Approvers only; paid bills locked)
+          canApproveFinance()
           && existing().status in ['unpaid', 'partial']
           && incoming().amountPaid >= existing().amountPaid
           && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1125,8 +1238,8 @@ service cloud.firestore {
         )
         ||
         (
-          // Bounced cheque / payment reversal rollback (Approvers only; strictly decreases amountPaid)
-          canApprove()
+          // Bounced cheque / payment reversal rollback (Finance Approvers only; strictly decreases amountPaid)
+          canApproveFinance()
           && existing().status in ['paid', 'partial']
           && incoming().amountPaid < existing().amountPaid
           && incoming().status in ['unpaid', 'partial']
@@ -1142,8 +1255,8 @@ service cloud.firestore {
         )
         ||
         (
-          // Verifying or rejecting a pending_verification UTR claim requires Approver + Maker != Checker (including residentUids[])
-          canApprove()
+          // Verifying or rejecting a pending_verification UTR claim requires Finance Approver + Maker != Checker (including residentUids[])
+          canApproveFinance()
           && existing().status == 'pending_verification'
           && request.auth.uid != existing().residentUid
           && (!('residentUids' in existing()) || !(request.auth.uid in existing().residentUids))
@@ -1186,7 +1299,7 @@ service cloud.firestore {
         || (isApprovedMember() && isLinkedResidentOnDoc(existing()))
       );
       allow list: if isCommitteeMemberInResource()
-        || isLinkedResidentOnDoc(existing());
+        || (isApprovedMember() && isLinkedResidentOnDoc(existing()));
 
       allow create: if isValidId(paymentId)
         && (isCommitteeStaff() || isApprovedMember())
@@ -1202,8 +1315,8 @@ service cloud.firestore {
 
       allow update: if isValidId(paymentId) && (
         (
-          // Financial Approver verifying/clearing or rejecting a pending payment: MANDATORY Maker != Checker
-          canApprove()
+          // Financial Approver (Treasurer / App Owner) verifying/clearing or rejecting a pending payment: MANDATORY Maker != Checker
+          canApproveFinance()
           && existing().verificationStatus in ['submitted_unverified', 'pending_clearance']
           && request.auth.uid != existing().createdByUid
           && request.auth.uid != existing().payerUid
@@ -1222,9 +1335,14 @@ service cloud.firestore {
         )
         ||
         (
-          // Financial Approver bouncing a pending/cleared cheque or reversing a cleared payment
-          canApprove()
+          // Financial Approver bouncing a pending/cleared cheque or reversing a cleared payment (Maker != Checker)
+          canApproveFinance()
           && existing().verificationStatus in ['pending_clearance', 'verified_cleared']
+          && (
+            existing().verificationStatus == 'pending_clearance'
+              ? (request.auth.uid != existing().createdByUid && request.auth.uid != existing().payerUid)
+              : (existing().verifiedByUid == '' || request.auth.uid != existing().verifiedByUid)
+          )
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'verificationStatus', 'rejectionOrBounceReason', 'reversalJournalEntryId', 'updatedAt'
           ])
@@ -1258,19 +1376,25 @@ service cloud.firestore {
         || (isApprovedMember() && isLinkedResidentOnDoc(existing()))
       );
       allow list: if isCommitteeMemberInResource()
-        || isLinkedResidentOnDoc(existing());
+        || (isApprovedMember() && isLinkedResidentOnDoc(existing()));
 
       allow create: if isValidId(receiptId)
-        && canApprove()
+        && canApproveFinance()
         && isValidPaymentReceipt(incoming(), receiptId)
         && incoming().status == 'valid'
         && incoming().issuedByUid == request.auth.uid
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/payments/$(incoming().paymentId))
+        && getAfter(/databases/$(database)/documents/payments/$(incoming().paymentId)).data.verificationStatus == 'verified_cleared'
+        && getAfter(/databases/$(database)/documents/payments/$(incoming().paymentId)).data.verifiedByUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/payments/$(incoming().paymentId)).data.receiptId == receiptId
+        && getAfter(/databases/$(database)/documents/payments/$(incoming().paymentId)).data.flatId == incoming().flatId
+        && getAfter(/databases/$(database)/documents/payments/$(incoming().paymentId)).data.amount == incoming().amount;
 
       allow update: if isValidId(receiptId) && (
         (
-          // Only status transition valid -> cancelled_bounced with reason is permitted
-          canApprove()
+          // Only status transition valid -> cancelled_bounced with reason is permitted (Finance Approvers)
+          canApproveFinance()
           && existing().status == 'valid'
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelledReason'])
           && incoming().status == 'cancelled_bounced'
@@ -1301,7 +1425,58 @@ service cloud.firestore {
         && isCommitteeStaff()
         && isValidJournalEntry(incoming(), entryId)
         && incoming().postedByUid == request.auth.uid
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && (
+          (
+            incoming().entryType == 'payment_verified'
+            && incoming().referenceType == 'payment'
+            && canApproveFinance()
+            && existsAfter(/databases/$(database)/documents/payments/$(incoming().referenceId))
+            && getAfter(/databases/$(database)/documents/payments/$(incoming().referenceId)).data.verificationStatus == 'verified_cleared'
+            && getAfter(/databases/$(database)/documents/payments/$(incoming().referenceId)).data.journalEntryId == entryId
+            && getAfter(/databases/$(database)/documents/payments/$(incoming().referenceId)).data.amount == incoming().totalDebit
+          )
+          ||
+          (
+            incoming().entryType == 'payment_reversal'
+            && incoming().referenceType == 'payment'
+            && canApproveFinance()
+            && existsAfter(/databases/$(database)/documents/payments/$(incoming().referenceId))
+            && getAfter(/databases/$(database)/documents/payments/$(incoming().referenceId)).data.verificationStatus in ['bounced', 'reversed']
+            && getAfter(/databases/$(database)/documents/payments/$(incoming().referenceId)).data.reversalJournalEntryId == entryId
+            && getAfter(/databases/$(database)/documents/payments/$(incoming().referenceId)).data.amount == incoming().totalDebit
+          )
+          ||
+          (
+            incoming().entryType == 'expense_paid'
+            && incoming().referenceType == 'expense'
+            && existsAfter(/databases/$(database)/documents/expenses/$(incoming().referenceId))
+            && getAfter(/databases/$(database)/documents/expenses/$(incoming().referenceId)).data.status == 'paid'
+            && getAfter(/databases/$(database)/documents/expenses/$(incoming().referenceId)).data.journalEntryId == entryId
+            && getAfter(/databases/$(database)/documents/expenses/$(incoming().referenceId)).data.amount == incoming().totalDebit
+          )
+          ||
+          (
+            incoming().entryType == 'expense_reversal'
+            && incoming().referenceType == 'expense'
+            && canApproveFinance()
+            && existsAfter(/databases/$(database)/documents/expenses/$(incoming().referenceId))
+            && getAfter(/databases/$(database)/documents/expenses/$(incoming().referenceId)).data.status == 'reversed'
+            && getAfter(/databases/$(database)/documents/expenses/$(incoming().referenceId)).data.reversalJournalEntryId == entryId
+            && getAfter(/databases/$(database)/documents/expenses/$(incoming().referenceId)).data.amount == incoming().totalDebit
+          )
+          ||
+          (
+            incoming().entryType == 'bill_generated'
+            && incoming().referenceType == 'bill'
+            && isCommitteeStaff()
+          )
+          ||
+          (
+            incoming().entryType in ['opening_balance', 'adjustment']
+            && canApproveFinance()
+          )
+        );
 
       // Financial lines, debits, credits, dates, and descriptions are strictly immutable forever
       allow update: if isValidId(entryId)
@@ -1342,8 +1517,8 @@ service cloud.firestore {
         )
         ||
         (
-          // Financial Approver approves or rejects a submitted expense: MANDATORY Maker != Checker
-          canApprove()
+          // Financial Approver (Treasurer / App Owner) approves or rejects a submitted expense: MANDATORY Maker != Checker
+          canApproveFinance()
           && existing().status == 'submitted'
           && request.auth.uid != existing().recordedByUid
           && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1374,9 +1549,10 @@ service cloud.firestore {
         )
         ||
         (
-          // Financial Approver reverses a paid expense via counter-journal (never deleted)
-          canApprove()
+          // Financial Approver reverses a paid expense via counter-journal (never deleted; Maker != Checker on disburser)
+          canApproveFinance()
           && (!('status' in existing()) || existing().status == 'paid')
+          && (!('paidByUid' in existing()) || existing().paidByUid == '' || request.auth.uid != existing().paidByUid)
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'status', 'reversalReason', 'reversalJournalEntryId', 'updatedAt'
           ])
@@ -1457,7 +1633,7 @@ service cloud.firestore {
         || (isApprovedMember() && existing().residentUid == request.auth.uid)
       );
       allow list: if isCommitteeMemberInResource()
-        || (isVerifiedUser() && existing().residentUid == request.auth.uid);
+        || (isApprovedMember() && existing().residentUid == request.auth.uid);
 
       allow create: if isValidId(complaintId)
         && isValidComplaint(incoming())
@@ -1477,7 +1653,7 @@ service cloud.firestore {
 
       allow update: if isValidId(complaintId) && (
         (
-          canApprove()
+          canApproveGovernance()
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminRemarks', 'committeeUids', 'updatedAt'])
           && isValidComplaint(incoming())
           && incoming().flatId == existing().flatId
@@ -1523,7 +1699,7 @@ service cloud.firestore {
         || (isApprovedMember() && existing().residentUid == request.auth.uid)
       );
       allow list: if isCommitteeMemberInResource()
-        || (isVerifiedUser() && existing().residentUid == request.auth.uid);
+        || (isApprovedMember() && existing().residentUid == request.auth.uid);
 
       allow create: if isValidId(requestId)
         && isApprovedMember()
@@ -1539,8 +1715,8 @@ service cloud.firestore {
 
       allow update: if isValidId(requestId) && (
         (
-          // Strict Maker != Checker: cannot approve your own flat change request
-          canApprove()
+          // Strict Maker != Checker: Governance Approver (Secretary / App Owner) cannot approve own flat change request
+          canApproveGovernance()
           && existing().status == 'pending_approval'
           && request.auth.uid != existing().residentUid
           && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1575,9 +1751,9 @@ service cloud.firestore {
       allow get: if isValidId(archiveId) && isCommitteeStaff();
       allow list: if isCommitteeMemberInResource();
 
-      // Always non-destructive (purged == false)
+      // Always non-destructive (purged == false); Financial Approvers (Treasurer / App Owner)
       allow create: if isValidId(archiveId)
-        && canApprove()
+        && canApproveFinance()
         && isValidArchiveRecord(incoming(), archiveId)
         && incoming().purged == false
         && incoming().archivedByUid == request.auth.uid

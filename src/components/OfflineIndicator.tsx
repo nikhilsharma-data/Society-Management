@@ -27,8 +27,8 @@ export const OfflineIndicator: React.FC<OfflineIndicatorProps> = ({ lastSyncedAt
         <p>{t('offlineBanner')}</p>
         <p className="text-[11px] text-amber-100">
           {formattedSync
-            ? `Last synced at ${formattedSync}. Balances shown may be outdated until reconnected.`
-            : 'Offline mode: Live financial balances cannot be verified until reconnected.'}
+            ? `Last synced at ${formattedSync}. Financial submissions and approvals are paused until reconnected.`
+            : 'Offline mode: Financial submissions, approvals, and live balance verification are paused until reconnected.'}
         </p>
       </div>
     </div>

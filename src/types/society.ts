@@ -81,6 +81,7 @@ export type ChartOfAccountCode =
 
 export type JournalEntryType =
   | 'opening_balance'
+  | 'bill_generated'
   | 'payment_verified'
   | 'payment_reversal'
   | 'expense_paid'
@@ -146,11 +147,15 @@ export const BILLING_MONTH_REGEX = /^\d{4}-\d{2}$/;
 export const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 
 export function canApproveFinanceRole(role: StaffRole | null | undefined): boolean {
-  return role === 'owner' || role === 'secretary' || role === 'treasurer';
+  return role === 'owner' || role === 'treasurer';
 }
 
 export function canApproveGovernanceRole(role: StaffRole | null | undefined): boolean {
   return role === 'owner' || role === 'secretary';
+}
+
+export function canApproveAnyRole(role: StaffRole | null | undefined): boolean {
+  return role === 'owner' || role === 'secretary' || role === 'treasurer';
 }
 
 export function getEffectiveExpenseStatus(expense: Pick<SocietyExpense, 'status'>): ExpenseStatus {
@@ -205,6 +210,8 @@ export interface BuildingPrivateConfig {
   nonOccupancyPercent: number;
   openingBankBalance: number;
   openingCashBalance: number;
+  openingBalanceLockedAt?: string;
+  openingBalanceLockedByUid?: string;
   initialized: boolean;
   committeeUids: string[];
   updatedAt: Timestamp;
@@ -222,6 +229,8 @@ export interface BuildingConfig {
   nonOccupancyPercent: number;
   openingBankBalance: number;
   openingCashBalance: number;
+  openingBalanceLockedAt?: string;
+  openingBalanceLockedByUid?: string;
   upiId: string;
   upiPayeeName?: string;
   publicPaymentInstructions?: string;
@@ -310,6 +319,8 @@ export function mergeBuildingConfigs(
     nonOccupancyPercent: privateCfg?.nonOccupancyPercent ?? legacyCfg?.nonOccupancyPercent ?? 10,
     openingBankBalance: privateCfg?.openingBankBalance ?? legacyCfg?.openingBankBalance ?? 0,
     openingCashBalance: privateCfg?.openingCashBalance ?? legacyCfg?.openingCashBalance ?? 0,
+    openingBalanceLockedAt: privateCfg?.openingBalanceLockedAt ?? '',
+    openingBalanceLockedByUid: privateCfg?.openingBalanceLockedByUid ?? '',
     initialized: privateCfg?.initialized ?? legacyCfg?.initialized ?? Boolean(publicCfg),
     committeeUids: privateCfg?.committeeUids ?? legacyCfg?.committeeUids ?? [],
     updatedAt: baseUpdatedAt,

@@ -503,6 +503,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           nonOccupancyPercent: genNocPct,
           committeeUids,
           approvedSchedule: chosenSchedule,
+          actor: { uid: userUid, name: userName, role: staffRole },
         },
         payments,
         journalEntries
@@ -519,6 +520,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
           setGenResultMsg(null);
         }, 1200);
       }
+    } catch (err) {
+      setGenResultMsg(err instanceof Error ? err.message : 'Unable to generate bills right now.');
     } finally {
       setGenerating(false);
     }

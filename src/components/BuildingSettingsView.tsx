@@ -68,6 +68,7 @@ interface BuildingSettingsViewProps {
   isAdmin: boolean;
   isAppOwner: boolean;
   canApprove: boolean;
+  canApproveGovernance?: boolean;
   staffRole: StaffRole | null;
   currentUserUid: string;
   currentUserName: string;
@@ -99,6 +100,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
   isAdmin,
   isAppOwner,
   canApprove,
+  canApproveGovernance,
   staffRole,
   currentUserUid,
   currentUserName,
@@ -155,6 +157,10 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
   const [bankName, setBankName] = useState(config?.bankName || '');
   const [accountNumber, setAccountNumber] = useState(config?.accountNumber || '');
   const [ifscCode, setIfscCode] = useState(config?.ifscCode || '');
+  const allowGovernance = canApproveGovernance ?? canApprove;
+  const isOpeningBalanceLocked = Boolean(config?.openingBalanceLockedAt);
+  const [lockOpeningOnSave, setLockOpeningOnSave] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [busyUid, setBusyUid] = useState<string | null>(null);
@@ -231,9 +237,10 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canApprove) return;
+    if (!canApprove && !allowGovernance) return;
     setSaving(true);
     setSaved(false);
+    setSettingsError(null);
     try {
       await updateBuildingSettings(
         {
@@ -248,6 +255,8 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
           nonOccupancyPercent,
           openingBankBalance,
           openingCashBalance,
+          openingBalanceLockedAt: config?.openingBalanceLockedAt || '',
+          openingBalanceLockedByUid: config?.openingBalanceLockedByUid || '',
           upiId,
           upiPayeeName: buildingName,
           publicPaymentInstructions,
@@ -266,17 +275,21 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
         currentMonth,
         { uid: currentUserUid, name: currentUserName, role: staffRole },
         payments,
-        journalEntries
+        journalEntries,
+        { lockOpeningBalances: lockOpeningOnSave }
       );
+      setLockOpeningOnSave(false);
       setSaved(true);
       setTimeout(() => setSaved(false), 2500);
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : 'Unable to save society settings.');
     } finally {
       setSaving(false);
     }
   };
 
   const handleApprove = async (req: AccessRequest) => {
-    if (!canApprove) return;
+    if (!allowGovernance) return;
     setBusyUid(req.uid);
     try {
       const flatBills = bills.filter((b) => b.flatId === req.requestedFlatId);
@@ -292,7 +305,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
   };
 
   const handleReject = async (req: AccessRequest) => {
-    if (!canApprove) return;
+    if (!allowGovernance) return;
     setBusyUid(req.uid);
     try {
       await rejectBuildingAccessRequest(req);
@@ -302,7 +315,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
   };
 
   const handleRevoke = async (member: BuildingMember) => {
-    if (!canApprove) return;
+    if (!allowGovernance) return;
     setBusyUid(member.uid);
     try {
       const flatBills = bills.filter((b) => b.flatId === member.flatId);
@@ -393,7 +406,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
     req: ChangeRequest,
     decision: 'approved' | 'rejected'
   ) => {
-    if (!canApprove) return;
+    if (!allowGovernance) return;
     setBusyChangeReqId(req.requestId);
     try {
       await reviewResidentChangeRequest(
@@ -441,6 +454,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
   };
 
   const handleRunNonDestructiveSnapshot = async () => {
+    if (!canApprove) return;
     setArchiveBusy(true);
     setArchiveFeedback(null);
     try {
@@ -458,6 +472,8 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
         'Non-destructive period snapshot saved & exported. All historical financial records remain intact.'
       );
       setTimeout(() => setArchiveFeedback(null), 5000);
+    } catch (err) {
+      setArchiveFeedback(err instanceof Error ? err.message : 'Unable to save snapshot.');
     } finally {
       setArchiveBusy(false);
     }
@@ -607,8 +623,8 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
                 {t('changeRequestsQueueTitle')} ({pendingChangeRequests.length})
               </span>
             </h2>
-            {!canApprove && (
-              <span className="text-xs text-amber-800">{t('approverOnlyHint')}</span>
+            {!allowGovernance && (
+              <span className="text-xs text-amber-800">Secretary / App Owner approval required</span>
             )}
           </div>
 
@@ -638,7 +654,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
                   )}
                   {cr.details && <p className="text-xs text-slate-600">{cr.details}</p>}
 
-                  {canApprove && (
+                  {allowGovernance && (
                     <div className="pt-1 space-y-2">
                       <input
                         type="text"
@@ -692,8 +708,8 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
               {t('pendingVerifyTitle')} ({pendingRequests.length})
             </h2>
 
-            {!canApprove && pendingRequests.length > 0 && (
-              <p className="text-xs text-amber-800">{t('approverOnlyHint')}</p>
+            {!allowGovernance && pendingRequests.length > 0 && (
+              <p className="text-xs text-amber-800">Secretary / App Owner approval required</p>
             )}
 
             {pendingRequests.length === 0 ? (
@@ -715,7 +731,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
                         <p className="text-xs text-slate-600 mt-1 italic">&ldquo;{req.note}&rdquo;</p>
                       )}
                     </div>
-                    {canApprove && (
+                    {allowGovernance && (
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
@@ -771,7 +787,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
                         {m.email}
                       </p>
                     </div>
-                    {canApprove && (
+                    {allowGovernance && (
                       <button
                         type="button"
                         disabled={busyUid === m.uid}
@@ -909,7 +925,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
             <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
-                disabled={archiveBusy || !hasEligibleArchiveRecords}
+                disabled={!canApprove || archiveBusy || !hasEligibleArchiveRecords}
                 onClick={handleRunNonDestructiveSnapshot}
                 className="inline-flex items-center gap-1.5 min-h-[42px] px-4 rounded-xl bg-[#0F4C45] text-white text-xs font-semibold hover:bg-[#0A3732] disabled:opacity-50 whitespace-nowrap cursor-pointer"
               >
@@ -918,6 +934,11 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
                   {archiveBusy ? t('archivingBusyBtn') : 'Save & Download Period Snapshot'}
                 </span>
               </button>
+              {!canApprove && (
+                <span className="text-xs text-amber-800">
+                  Treasurer or App Owner approval required to record fiscal snapshots
+                </span>
+              )}
             </div>
           </div>
 
@@ -975,8 +996,18 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">{t('societyRatesSub')}</p>
           </div>
-          {isAdmin && !canApprove && (
+          {isAdmin && !canApprove && !allowGovernance && (
             <span className="text-xs text-amber-800">{t('approverOnlyHint')}</span>
+          )}
+          {isAdmin && allowGovernance && !canApprove && (
+            <span className="text-xs text-slate-600">
+              Secretary scope: Society profile &amp; public UPI settings editable
+            </span>
+          )}
+          {isAdmin && canApprove && !allowGovernance && (
+            <span className="text-xs text-slate-600">
+              Treasurer scope: Rates, bank account &amp; opening balances editable
+            </span>
           )}
         </div>
 
@@ -988,7 +1019,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
             <input
               type="text"
               required
-              disabled={!canApprove}
+              disabled={!allowGovernance}
               maxLength={80}
               value={buildingName}
               onChange={(e) => setBuildingName(e.target.value)}
@@ -1002,7 +1033,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
             <input
               type="text"
               required
-              disabled={!canApprove}
+              disabled={!allowGovernance}
               maxLength={200}
               value={address}
               onChange={(e) => setAddress(e.target.value)}
@@ -1015,7 +1046,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
             </label>
             <input
               type="text"
-              disabled={!canApprove}
+              disabled={!allowGovernance}
               maxLength={60}
               value={registrationNo}
               onChange={(e) => setRegistrationNo(e.target.value)}
@@ -1028,7 +1059,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
             </label>
             <input
               type="text"
-              disabled={!canApprove}
+              disabled={!allowGovernance}
               maxLength={100}
               value={upiId}
               onChange={(e) => setUpiId(e.target.value)}
@@ -1041,7 +1072,7 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
             </label>
             <input
               type="text"
-              disabled={!canApprove}
+              disabled={!allowGovernance}
               maxLength={400}
               value={publicPaymentInstructions}
               onChange={(e) => setPublicPaymentInstructions(e.target.value)}
@@ -1156,11 +1187,11 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  {t('openingBankField')}
+                  {t('openingBankField')} {isOpeningBalanceLocked ? '(Locked)' : ''}
                 </label>
                 <input
                   type="number"
-                  disabled={!canApprove}
+                  disabled={!canApprove || isOpeningBalanceLocked}
                   min={-10000000}
                   max={100000000}
                   value={openingBankBalance}
@@ -1170,17 +1201,45 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  {t('openingCashField')}
+                  {t('openingCashField')} {isOpeningBalanceLocked ? '(Locked)' : ''}
                 </label>
                 <input
                   type="number"
-                  disabled={!canApprove}
+                  disabled={!canApprove || isOpeningBalanceLocked}
                   min={-1000000}
                   max={10000000}
                   value={openingCashBalance}
                   onChange={(e) => setOpeningCashBalance(Number(e.target.value) || 0)}
                   className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm font-mono tabular-nums text-slate-900 disabled:bg-slate-50"
                 />
+              </div>
+
+              <div className="sm:col-span-2">
+                {isOpeningBalanceLocked ? (
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2">
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Opening balances are permanently locked as of{' '}
+                      <strong>{config?.openingBalanceLockedAt?.slice(0, 10)}</strong>. Future
+                      corrections require an auditable adjustment journal entry.
+                    </span>
+                  </div>
+                ) : (
+                  canApprove && (
+                    <label className="flex items-center gap-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={lockOpeningOnSave}
+                        onChange={(e) => setLockOpeningOnSave(e.target.checked)}
+                        className="w-4 h-4 accent-[#0F4C45]"
+                      />
+                      <span>
+                        Lock opening bank &amp; cash balances permanently on save (also locks
+                        automatically once the opening balance journal is posted).
+                      </span>
+                    </label>
+                  )
+                )}
               </div>
 
               <div>
@@ -1226,7 +1285,13 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
           )}
         </div>
 
-        {canApprove && (
+        {settingsError && (
+          <p className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
+            {settingsError}
+          </p>
+        )}
+
+        {(canApprove || allowGovernance) && (
           <div className="pt-2 flex items-center justify-between gap-4">
             {saved ? (
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">

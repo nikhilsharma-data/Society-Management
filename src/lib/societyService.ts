@@ -6,6 +6,7 @@ import {
   getDocs,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -17,19 +18,24 @@ import {
   allocatePaymentToBills,
   buildExpensePaidJournalLines,
   buildExpenseReversalJournalLines,
+  buildMonthlyBillingJournalLines,
   buildOpeningBalanceJournalLines,
   buildPaymentClearedJournalLines,
   buildPaymentReversalJournalLines,
   canActorApproveTransaction,
   computeMultiHeadBillBreakdown,
-  generateSequentialReceiptNumber,
+  formatSequentialReceiptNumber,
+  getIndianFinancialYearTag,
   isDuplicatePaymentReference,
+  normalizePaymentRefKey,
   sanitizeCsvCell,
   validateBalancedJournal,
 } from './accounting';
 import {
   DEFAULT_SOCIETY_ADDRESS,
   DEFAULT_SOCIETY_NAME,
+  canApproveFinanceRole,
+  canApproveGovernanceRole,
   clampStr,
   computeArchivePreview,
   computeFlatArrears,
@@ -75,7 +81,20 @@ import {
   type TenancyHistoryRecord,
 } from '../types/society';
 
-export async function writeAuditLog(params: {
+/**
+ * Priority 4 Financial Safety Guard:
+ * Blocks financial mutations when the browser is offline so users never queue stale
+ * payment submissions, receipt approvals, or expense postings against outdated state.
+ */
+export function assertOnlineForFinancialWrite(actionLabel = 'financial action'): void {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error(
+      `You are currently offline. Please reconnect to the internet before completing this ${actionLabel}.`
+    );
+  }
+}
+
+function buildAuditLogRecord(params: {
   eventType: AuditEventType;
   actorUid: string;
   actorName: string;
@@ -84,10 +103,11 @@ export async function writeAuditLog(params: {
   targetId: string;
   summary: string;
   committeeUids: string[];
-}): Promise<void> {
+}): { logId: string; data: Record<string, unknown> } {
   const logId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  try {
-    await setDoc(doc(db, 'auditLogs', logId), {
+  return {
+    logId,
+    data: {
       logId,
       eventType: params.eventType,
       actorUid: params.actorUid,
@@ -98,7 +118,23 @@ export async function writeAuditLog(params: {
       summary: clampStr(params.summary, 300),
       committeeUids: params.committeeUids.slice(0, 10),
       createdAt: serverTimestamp(),
-    });
+    },
+  };
+}
+
+export async function writeAuditLog(params: {
+  eventType: AuditEventType;
+  actorUid: string;
+  actorName: string;
+  actorRole: string;
+  targetType: string;
+  targetId: string;
+  summary: string;
+  committeeUids: string[];
+}): Promise<void> {
+  const { logId, data } = buildAuditLogRecord(params);
+  try {
+    await setDoc(doc(db, 'auditLogs', logId), data);
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `auditLogs/${logId}`);
   }
@@ -496,29 +532,9 @@ export async function createChargeSchedule(params: {
   actorRole: StaffRole;
   committeeUids: string[];
 }): Promise<string> {
+  assertOnlineForFinancialWrite('charge schedule creation');
   const scheduleId = `sched_${params.effectiveFrom.replace('-', '')}_${Date.now()}`;
-  try {
-    await setDoc(doc(db, 'chargeSchedules', scheduleId), {
-      scheduleId,
-      title: clampStr(params.title, 120),
-      resolutionNumber: clampStr(params.resolutionNumber, 80),
-      effectiveFrom: params.effectiveFrom,
-      effectiveTo: clampStr(params.effectiveTo, 10),
-      heads: params.heads.slice(0, 15),
-      status: 'draft',
-      createdByUid: params.actorUid,
-      createdByName: clampStr(params.actorName, 80) || 'Committee',
-      approvedByUid: '',
-      approvedByName: '',
-      committeeUids: params.committeeUids.slice(0, 10),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `chargeSchedules/${scheduleId}`);
-  }
-
-  await writeAuditLog({
+  const audit = buildAuditLogRecord({
     eventType: 'charge_schedule_created',
     actorUid: params.actorUid,
     actorName: params.actorName,
@@ -529,6 +545,31 @@ export async function createChargeSchedule(params: {
     committeeUids: params.committeeUids,
   });
 
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'chargeSchedules', scheduleId), {
+    scheduleId,
+    title: clampStr(params.title, 120),
+    resolutionNumber: clampStr(params.resolutionNumber, 80),
+    effectiveFrom: params.effectiveFrom,
+    effectiveTo: clampStr(params.effectiveTo, 10),
+    heads: params.heads.slice(0, 15),
+    status: 'draft',
+    createdByUid: params.actorUid,
+    createdByName: clampStr(params.actorName, 80) || 'Committee',
+    approvedByUid: '',
+    approvedByName: '',
+    committeeUids: params.committeeUids.slice(0, 10),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'auditLogs', audit.logId), audit.data);
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `chargeSchedules/${scheduleId}`);
+  }
+
   return scheduleId;
 }
 
@@ -536,6 +577,7 @@ export async function approveChargeSchedule(
   schedule: ChargeSchedule,
   actor: { uid: string; name: string; role: StaffRole | null }
 ): Promise<void> {
+  assertOnlineForFinancialWrite('charge schedule approval');
   const check = canActorApproveTransaction({
     actorUid: actor.uid,
     actorRole: actor.role,
@@ -545,18 +587,7 @@ export async function approveChargeSchedule(
     throw new Error(check.reason || 'Approval denied.');
   }
 
-  try {
-    await updateDoc(doc(db, 'chargeSchedules', schedule.scheduleId), {
-      status: 'approved',
-      approvedByUid: actor.uid,
-      approvedByName: clampStr(actor.name, 80) || 'Approver',
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `chargeSchedules/${schedule.scheduleId}`);
-  }
-
-  await writeAuditLog({
+  const audit = buildAuditLogRecord({
     eventType: 'charge_schedule_approved',
     actorUid: actor.uid,
     actorName: actor.name,
@@ -566,6 +597,21 @@ export async function approveChargeSchedule(
     summary: `Approved charge schedule "${schedule.title}" (${schedule.resolutionNumber})`,
     committeeUids: schedule.committeeUids,
   });
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'chargeSchedules', schedule.scheduleId), {
+    status: 'approved',
+    approvedByUid: actor.uid,
+    approvedByName: clampStr(actor.name, 80) || 'Approver',
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'auditLogs', audit.logId), audit.data);
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `chargeSchedules/${schedule.scheduleId}`);
+  }
 }
 
 export async function generateMonthlyBillsForBuilding(
@@ -582,10 +628,12 @@ export async function generateMonthlyBillsForBuilding(
     nonOccupancyPercent: number;
     committeeUids: string[];
     approvedSchedule?: ChargeSchedule | null;
+    actor?: { uid: string; name: string; role: StaffRole | null };
   },
   payments: SocietyPayment[] = [],
   journalEntries: JournalEntry[] = []
 ): Promise<number> {
+  assertOnlineForFinancialWrite('monthly bill generation');
   const existingSet = new Set(
     existingBills
       .filter((b) => b.billingMonth === options.billingMonth)
@@ -596,83 +644,129 @@ export async function generateMonthlyBillsForBuilding(
   if (missingFlats.length === 0) return 0;
 
   const newBillDocs: MaintenanceBill[] = [];
-  const chunkSize = 12;
   const safeNocPct = Math.max(0, Math.min(10, Number(options.nonOccupancyPercent) || 0));
+  const safeCommittee = options.committeeUids.slice(0, 10);
 
-  for (let i = 0; i < missingFlats.length; i += chunkSize) {
-    const slice = missingFlats.slice(i, i + chunkSize);
-    const batch = writeBatch(db);
+  let totalBaseService = 0;
+  let totalSinkingFund = 0;
+  let totalOtherAndNoc = 0;
 
-    slice.forEach((flat) => {
-      let baseAmount = Math.max(0, Math.min(100000, Number(options.equalServiceCharge) || 0));
-      let sinkingFund = Math.max(0, Math.min(50000, Number(options.sinkingFund) || 0));
-      let nonOccupancyCharge = 0;
-      let otherCharges = 0;
-      let lineItems = undefined;
-      let chargeScheduleId = '';
+  // All 56 flats + 1 double-entry receivables journal + 1 audit log (<= 58 writes) fit inside one atomic batch
+  const batch = writeBatch(db);
 
-      if (options.approvedSchedule && options.approvedSchedule.status === 'approved') {
-        const computed = computeMultiHeadBillBreakdown(flat, options.approvedSchedule.heads);
-        baseAmount = computed.baseAmount;
-        sinkingFund = computed.sinkingFund;
-        nonOccupancyCharge = computed.nonOccupancyCharge;
-        otherCharges = computed.otherCharges;
-        lineItems = computed.lineItems;
-        chargeScheduleId = options.approvedSchedule.scheduleId;
-      } else {
-        // NEVER auto-apply Non-Occupancy Charge to empty flats or NOC-exempt flats!
-        if (
-          options.applyNonOccupancyCharge &&
-          flat.occupancyStatus === 'rented' &&
-          !flat.nocExempt
-        ) {
-          nonOccupancyCharge = Math.round((baseAmount * safeNocPct) / 100);
-        }
+  missingFlats.forEach((flat) => {
+    let baseAmount = Math.max(0, Math.min(100000, Number(options.equalServiceCharge) || 0));
+    let sinkingFund = Math.max(0, Math.min(50000, Number(options.sinkingFund) || 0));
+    let nonOccupancyCharge = 0;
+    let otherCharges = 0;
+    let lineItems = undefined;
+    let chargeScheduleId = '';
+
+    if (options.approvedSchedule && options.approvedSchedule.status === 'approved') {
+      const computed = computeMultiHeadBillBreakdown(flat, options.approvedSchedule.heads);
+      baseAmount = computed.baseAmount;
+      sinkingFund = computed.sinkingFund;
+      nonOccupancyCharge = computed.nonOccupancyCharge;
+      otherCharges = computed.otherCharges;
+      lineItems = computed.lineItems;
+      chargeScheduleId = options.approvedSchedule.scheduleId;
+    } else {
+      // NEVER auto-apply Non-Occupancy Charge to empty flats or NOC-exempt flats!
+      if (
+        options.applyNonOccupancyCharge &&
+        flat.occupancyStatus === 'rented' &&
+        !flat.nocExempt
+      ) {
+        nonOccupancyCharge = Math.round((baseAmount * safeNocPct) / 100);
       }
-
-      const totalAmount = baseAmount + sinkingFund + nonOccupancyCharge + otherCharges;
-      const billId = `${options.billingMonth}_${flat.flatNumber}`;
-      const residentUids = Array.from(
-        new Set([...(flat.residentUids || []), ...(flat.residentUid ? [flat.residentUid] : [])].filter(Boolean))
-      ).slice(0, 6);
-
-      const billPayload: Record<string, unknown> = {
-        billId,
-        flatId: flat.flatNumber,
-        billingMonth: options.billingMonth,
-        ownerName: clampStr(flat.ownerName, 80),
-        occupancyStatus: flat.occupancyStatus,
-        baseAmount,
-        sinkingFund,
-        nonOccupancyCharge,
-        lateFee: 0,
-        otherCharges,
-        totalAmount,
-        amountPaid: 0,
-        status: 'unpaid' as BillStatus,
-        dueDate: clampStr(options.dueDate, 20),
-        paymentMode: '' as PaymentMode,
-        paymentRef: '',
-        receiptNo: '',
-        paidDate: '',
-        residentUid: flat.residentUid || '',
-        residentUids,
-        committeeUids: options.committeeUids.slice(0, 10),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      if (lineItems) billPayload.lineItems = lineItems;
-      if (chargeScheduleId) billPayload.chargeScheduleId = chargeScheduleId;
-
-      batch.set(doc(db, 'maintenanceBills', billId), billPayload);
-      newBillDocs.push(billPayload as unknown as MaintenanceBill);
-    });
-
-    try {
-      await batch.commit();
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'maintenanceBills');
     }
+
+    const totalAmount = baseAmount + sinkingFund + nonOccupancyCharge + otherCharges;
+    totalBaseService += baseAmount;
+    totalSinkingFund += sinkingFund;
+    totalOtherAndNoc += nonOccupancyCharge + otherCharges;
+
+    const billId = `${options.billingMonth}_${flat.flatNumber}`;
+    const residentUids = Array.from(
+      new Set([...(flat.residentUids || []), ...(flat.residentUid ? [flat.residentUid] : [])].filter(Boolean))
+    ).slice(0, 6);
+
+    const billPayload: Record<string, unknown> = {
+      billId,
+      flatId: flat.flatNumber,
+      billingMonth: options.billingMonth,
+      ownerName: clampStr(flat.ownerName, 80),
+      occupancyStatus: flat.occupancyStatus,
+      baseAmount,
+      sinkingFund,
+      nonOccupancyCharge,
+      lateFee: 0,
+      otherCharges,
+      totalAmount,
+      amountPaid: 0,
+      status: 'unpaid' as BillStatus,
+      dueDate: clampStr(options.dueDate, 20),
+      paymentMode: '' as PaymentMode,
+      paymentRef: '',
+      receiptNo: '',
+      paidDate: '',
+      residentUid: flat.residentUid || '',
+      residentUids,
+      committeeUids: safeCommittee,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (lineItems) billPayload.lineItems = lineItems;
+    if (chargeScheduleId) billPayload.chargeScheduleId = chargeScheduleId;
+
+    batch.set(doc(db, 'maintenanceBills', billId), billPayload);
+    newBillDocs.push(billPayload as unknown as MaintenanceBill);
+  });
+
+  // Double-Entry Completeness (Priority 2): Post Dr 1100 Maintenance Receivables / Cr Income & Sinking Fund
+  let postedBillingJournal: JournalEntry | null = null;
+  if (options.actor && options.actor.uid && totalBaseService + totalSinkingFund + totalOtherAndNoc > 0) {
+    const billingLines = buildMonthlyBillingJournalLines({
+      billingMonth: options.billingMonth,
+      billCount: newBillDocs.length,
+      baseTotal: totalBaseService,
+      sinkingFundTotal: totalSinkingFund,
+      nocAndOtherTotal: totalOtherAndNoc,
+    });
+    const jCheck = validateBalancedJournal(billingLines);
+    if (jCheck.valid) {
+      const entryId = `je_bill_${options.billingMonth.replace('-', '')}_${Date.now()}`;
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const journalDoc = {
+        entryId,
+        entryDate: todayStr,
+        billingMonth: options.billingMonth,
+        entryType: 'bill_generated' as const,
+        referenceType: 'bill' as const,
+        referenceId: options.billingMonth,
+        description: clampStr(
+          `Monthly maintenance billing raised for ${newBillDocs.length} flats (${options.billingMonth})`,
+          240
+        ),
+        lines: billingLines,
+        totalDebit: jCheck.totalDebit,
+        totalCredit: jCheck.totalCredit,
+        reversesEntryId: '',
+        postedByUid: options.actor.uid,
+        postedByName: clampStr(options.actor.name, 80) || 'Committee Staff',
+        approvedByUid: options.approvedSchedule?.approvedByUid || '',
+        committeeUids: safeCommittee,
+        createdAt: serverTimestamp(),
+      };
+      batch.set(doc(db, 'journalEntries', entryId), journalDoc);
+      postedBillingJournal = journalDoc as unknown as JournalEntry;
+    }
+  }
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'maintenanceBills');
   }
 
   await syncBuildingSummary(
@@ -682,7 +776,7 @@ export async function generateMonthlyBillsForBuilding(
     config,
     options.billingMonth,
     payments,
-    journalEntries
+    postedBillingJournal ? [...journalEntries, postedBillingJournal] : journalEntries
   );
   return missingFlats.length;
 }
@@ -708,21 +802,24 @@ export async function submitPaymentTransaction(params: {
   existingBills: MaintenanceBill[];
   committeeUids: string[];
 }): Promise<string> {
+  assertOnlineForFinancialWrite('payment submission');
   const safeAmount = Math.max(1, Math.min(2000000, Math.round(Number(params.amount) || 0)));
   const cleanRef = clampStr(params.paymentRef, 80);
+  const cleanChequeNo = params.paymentMode === 'Cheque' ? clampStr(params.chequeNumber || '', 40) : '';
+  const effectiveRef = cleanRef || cleanChequeNo;
 
   if ((params.paymentMode === 'UPI' || params.paymentMode === 'Bank Transfer') && cleanRef.length < 4) {
     throw new Error('Please enter a valid UTR / Transaction Reference (at least 4 characters).');
   }
-  if (params.paymentMode === 'Cheque' && clampStr(params.chequeNumber || '', 40).length < 4) {
+  if (params.paymentMode === 'Cheque' && cleanChequeNo.length < 4) {
     throw new Error('Please enter a valid Cheque Number.');
   }
 
   if (
-    cleanRef.length >= 4 &&
-    isDuplicatePaymentReference(cleanRef, params.existingPayments, params.existingBills)
+    effectiveRef.length >= 4 &&
+    isDuplicatePaymentReference(effectiveRef, params.existingPayments, params.existingBills)
   ) {
-    throw new Error(`Duplicate reference "${cleanRef}": this UTR / reference has already been submitted.`);
+    throw new Error(`Duplicate reference "${effectiveRef}": this UTR / reference has already been submitted.`);
   }
 
   const paymentId = `pay_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -743,58 +840,99 @@ export async function submitPaymentTransaction(params: {
     )
   ).slice(0, 6);
 
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'payments', paymentId), {
-    paymentId,
-    flatId: params.flat.flatNumber,
-    ownerName: clampStr(params.flat.ownerName, 80),
-    amount: safeAmount,
-    paymentMode: params.paymentMode,
-    paymentRef: cleanRef || clampStr(params.chequeNumber || '', 40),
-    chequeNumber: params.paymentMode === 'Cheque' ? clampStr(params.chequeNumber || '', 40) : '',
-    chequeDate: params.paymentMode === 'Cheque' ? clampStr(params.chequeDate || '', 20) : '',
-    chequeBank: params.paymentMode === 'Cheque' ? clampStr(params.chequeBank || '', 80) : '',
-    submittedDate: clampStr(params.submittedDate, 20),
-    verificationStatus: initialStatus,
-    allocations,
-    unallocatedAmount,
-    createdByUid: params.actorUid,
-    createdByName: clampStr(params.actorName, 80) || 'Member',
-    payerUid: params.payerUid,
-    verifiedByUid: '',
-    verifiedByName: '',
-    verifiedAtIso: '',
-    rejectionOrBounceReason: '',
-    receiptId: '',
-    receiptNo: '',
-    journalEntryId: '',
-    reversalJournalEntryId: '',
-    residentUids,
-    committeeUids: params.committeeUids.slice(0, 10),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  // If resident submitted against a single unpaid/partial bill, also mark bill pending_verification for visual feedback
-  if (
+  const refKey = effectiveRef.length >= 4 ? normalizePaymentRefKey(effectiveRef) : '';
+  const shouldMarkBillPending =
     params.actorRole === 'resident' &&
     allocations.length > 0 &&
-    params.paymentMode !== 'Cash'
-  ) {
-    const primaryBill = params.candidateBills.find((b) => b.billId === allocations[0].billId);
-    if (primaryBill && (primaryBill.status === 'unpaid' || primaryBill.status === 'partial')) {
-      batch.update(doc(db, 'maintenanceBills', primaryBill.billId), {
-        paymentMode: params.paymentMode,
-        paymentRef: cleanRef || clampStr(params.chequeNumber || '', 40),
-        status: 'pending_verification',
-        updatedAt: serverTimestamp(),
-      });
-    }
-  }
+    params.paymentMode !== 'Cash';
+  const primaryBillId = shouldMarkBillPending ? allocations[0].billId : null;
 
   try {
-    await batch.commit();
+    await runTransaction(db, async (tx) => {
+      // 1. ALL reads first (server-enforced UTR/Cheque uniqueness lock + live bill status)
+      const refLockRef = refKey ? doc(db, 'paymentRefs', refKey) : null;
+      const refLockSnap = refLockRef ? await tx.get(refLockRef) : null;
+
+      if (refLockSnap?.exists() && refLockSnap.data().status === 'active') {
+        throw new Error(
+          `Duplicate reference "${effectiveRef}": this UTR / cheque reference is already locked by another payment.`
+        );
+      }
+
+      const primaryBillRef = primaryBillId ? doc(db, 'maintenanceBills', primaryBillId) : null;
+      const primaryBillSnap = primaryBillRef ? await tx.get(primaryBillRef) : null;
+
+      // 2. ALL writes second (atomic payment creation + reference lock + optional bill status)
+      tx.set(doc(db, 'payments', paymentId), {
+        paymentId,
+        flatId: params.flat.flatNumber,
+        ownerName: clampStr(params.flat.ownerName, 80),
+        amount: safeAmount,
+        paymentMode: params.paymentMode,
+        paymentRef: effectiveRef,
+        chequeNumber: cleanChequeNo,
+        chequeDate: params.paymentMode === 'Cheque' ? clampStr(params.chequeDate || '', 20) : '',
+        chequeBank: params.paymentMode === 'Cheque' ? clampStr(params.chequeBank || '', 80) : '',
+        submittedDate: clampStr(params.submittedDate, 20),
+        verificationStatus: initialStatus,
+        allocations,
+        unallocatedAmount,
+        createdByUid: params.actorUid,
+        createdByName: clampStr(params.actorName, 80) || 'Member',
+        payerUid: params.payerUid,
+        verifiedByUid: '',
+        verifiedByName: '',
+        verifiedAtIso: '',
+        rejectionOrBounceReason: '',
+        receiptId: '',
+        receiptNo: '',
+        journalEntryId: '',
+        reversalJournalEntryId: '',
+        residentUids,
+        committeeUids: params.committeeUids.slice(0, 10),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (refLockRef && refKey) {
+        if (refLockSnap?.exists()) {
+          // Previously released lock being cleanly reused for a new submission
+          tx.update(refLockRef, {
+            paymentId,
+            flatId: params.flat.flatNumber,
+            status: 'active',
+            createdByUid: params.actorUid,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(refLockRef, {
+            refKey,
+            paymentId,
+            flatId: params.flat.flatNumber,
+            status: 'active',
+            createdByUid: params.actorUid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      if (primaryBillRef && primaryBillSnap?.exists()) {
+        const liveBill = primaryBillSnap.data() as MaintenanceBill;
+        if (liveBill.status === 'unpaid' || liveBill.status === 'partial') {
+          tx.update(primaryBillRef, {
+            paymentMode: params.paymentMode,
+            paymentRef: effectiveRef,
+            status: 'pending_verification',
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+    });
   } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Duplicate reference')) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.CREATE, `payments/${paymentId}`);
   }
 
@@ -813,6 +951,7 @@ export async function verifyAndClearPaymentTransaction(params: {
   config: BuildingConfig | null;
   currentMonth: string;
 }): Promise<{ receiptNo: string; journalEntryId: string }> {
+  assertOnlineForFinancialWrite('payment verification');
   const check = canActorApproveTransaction({
     actorUid: params.actor.uid,
     actorRole: params.actor.role,
@@ -830,137 +969,225 @@ export async function verifyAndClearPaymentTransaction(params: {
     throw new Error('Only pending payments or cheques awaiting clearance can be verified.');
   }
 
-  // Re-compute allocation safely against live unpaid/partial bills of this flat
-  const flatBills = params.allBills.filter((b) => b.flatId === params.payment.flatId);
-  const { allocations, unallocatedAmount } = allocatePaymentToBills(params.payment.amount, flatBills);
-  const allocatedTotal = allocations.reduce((sum, a) => sum + a.allocatedAmount, 0);
-
-  const lines = buildPaymentClearedJournalLines({
-    flatId: params.payment.flatId,
-    paymentMode: params.payment.paymentMode,
-    amount: params.payment.amount,
-    allocatedTotal,
-    unallocatedAmount,
-    paymentRef: params.payment.paymentRef,
-  });
-
-  const journalCheck = validateBalancedJournal(lines);
-  if (!journalCheck.valid) {
-    throw new Error(journalCheck.error || 'Unbalanced payment journal.');
-  }
-
   const nowIso = new Date().toISOString();
   const todayStr = nowIso.slice(0, 10);
   const billingMonth = todayStr.slice(0, 7);
+  const fyTag = getIndianFinancialYearTag(todayStr);
+  const counterId = `receipts_${fyTag}`;
   const receiptId = `rcpt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  const receiptNo = generateSequentialReceiptNumber(params.allReceipts, todayStr);
   const journalEntryId = `je_pay_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
 
-  const batch = writeBatch(db);
-
-  // 1. Mark payment verified_cleared
-  batch.update(doc(db, 'payments', params.payment.paymentId), {
-    verificationStatus: 'verified_cleared',
-    allocations,
-    unallocatedAmount,
-    verifiedByUid: params.actor.uid,
-    verifiedByName: clampStr(params.actor.name, 80) || 'Approver',
-    verifiedAtIso: nowIso,
-    receiptId,
-    receiptNo,
-    journalEntryId,
-    updatedAt: serverTimestamp(),
+  // Fallback sequence baseline if /counters/receipts_{fyTag} has not yet been initialized
+  const fyPrefix = `SM/${fyTag}/`;
+  let fallbackMaxSeq = 0;
+  params.allReceipts.forEach((r) => {
+    if (r.receiptNo?.startsWith(fyPrefix)) {
+      const parsed = parseInt(r.receiptNo.slice(fyPrefix.length), 10);
+      if (!Number.isNaN(parsed) && parsed > fallbackMaxSeq) fallbackMaxSeq = parsed;
+    }
   });
 
-  // 2. Mint immutable sequential receipt
-  batch.set(doc(db, 'receipts', receiptId), {
-    receiptId,
-    receiptNo,
-    paymentId: params.payment.paymentId,
-    flatId: params.payment.flatId,
-    ownerName: params.payment.ownerName,
-    amount: params.payment.amount,
-    paymentMode: params.payment.paymentMode,
-    paymentRef: params.payment.paymentRef,
-    allocations,
-    unallocatedAmount,
-    status: 'valid',
-    issuedByUid: params.actor.uid,
-    issuedByName: clampStr(params.actor.name, 80) || 'Approver',
-    issuedDate: todayStr,
-    cancelledReason: '',
-    residentUids: params.payment.residentUids.slice(0, 6),
-    committeeUids: params.payment.committeeUids.slice(0, 10),
-    createdAt: serverTimestamp(),
-  });
+  // Candidate unpaid/partial bills for this flat (read live inside runTransaction)
+  const candidateBillIds = params.allBills
+    .filter((b) => b.flatId === params.payment.flatId && b.status !== 'paid')
+    .sort((a, b) => a.billingMonth.localeCompare(b.billingMonth))
+    .slice(0, 24)
+    .map((b) => b.billId);
 
-  // 3. Post immutable balanced Double-Entry Journal Entry
-  batch.set(doc(db, 'journalEntries', journalEntryId), {
-    entryId: journalEntryId,
-    entryDate: todayStr,
-    billingMonth,
-    entryType: 'payment_verified',
-    referenceType: 'payment',
-    referenceId: params.payment.paymentId,
-    description: clampStr(
-      `Verified ${params.payment.paymentMode} payment ${receiptNo} for ${params.payment.flatId}`,
-      240
-    ),
-    lines,
-    totalDebit: journalCheck.totalDebit,
-    totalCredit: journalCheck.totalCredit,
-    reversesEntryId: '',
-    postedByUid: params.actor.uid,
-    postedByName: clampStr(params.actor.name, 80) || 'Approver',
-    approvedByUid: params.actor.uid,
-    committeeUids: params.payment.committeeUids.slice(0, 10),
-    createdAt: serverTimestamp(),
-  });
-
-  // 4. Apply allocations to target MaintenanceBills
+  let finalReceiptNo = '';
+  let finalAllocations = params.payment.allocations;
+  let finalUnallocated = params.payment.unallocatedAmount;
   const updatedBillsMap = new Map<string, MaintenanceBill>();
-  allocations.forEach((alloc) => {
-    const bill = params.allBills.find((b) => b.billId === alloc.billId);
-    if (!bill) return;
-    const nextAmountPaid = Math.min(bill.totalAmount, bill.amountPaid + alloc.allocatedAmount);
-    const nextStatus: BillStatus =
-      nextAmountPaid >= bill.totalAmount ? 'paid' : nextAmountPaid > 0 ? 'partial' : 'unpaid';
-    batch.update(doc(db, 'maintenanceBills', bill.billId), {
-      amountPaid: nextAmountPaid,
-      status: nextStatus,
-      paymentMode: params.payment.paymentMode,
-      paymentRef: params.payment.paymentRef,
-      receiptNo,
-      paidDate: todayStr,
-      updatedAt: serverTimestamp(),
-    });
-    updatedBillsMap.set(bill.billId, {
-      ...bill,
-      amountPaid: nextAmountPaid,
-      status: nextStatus,
-      paymentMode: params.payment.paymentMode,
-      paymentRef: params.payment.paymentRef,
-      receiptNo,
-      paidDate: todayStr,
-    });
-  });
 
   try {
-    await batch.commit();
+    await runTransaction(db, async (tx) => {
+      // 1. ALL reads first: live payment, monotonic FY receipt counter, and live candidate bills
+      const paymentRef = doc(db, 'payments', params.payment.paymentId);
+      const counterRef = doc(db, 'counters', counterId);
+      const [paymentSnap, counterSnap] = await Promise.all([
+        tx.get(paymentRef),
+        tx.get(counterRef),
+      ]);
+
+      if (!paymentSnap.exists()) {
+        throw new Error('Payment record no longer exists.');
+      }
+      const livePayment = paymentSnap.data() as SocietyPayment;
+      if (
+        livePayment.verificationStatus !== 'submitted_unverified' &&
+        livePayment.verificationStatus !== 'pending_clearance'
+      ) {
+        throw new Error('This payment has already been processed by another approver.');
+      }
+
+      const liveCheck = canActorApproveTransaction({
+        actorUid: params.actor.uid,
+        actorRole: params.actor.role,
+        creatorUid: livePayment.createdByUid,
+        payerUid: livePayment.payerUid,
+      });
+      if (!liveCheck.allowed) {
+        throw new Error(liveCheck.reason || 'Maker != Checker violation.');
+      }
+
+      const liveFlatBills: MaintenanceBill[] = [];
+      for (const billId of candidateBillIds) {
+        const billSnap = await tx.get(doc(db, 'maintenanceBills', billId));
+        if (billSnap.exists()) {
+          liveFlatBills.push(billSnap.data() as MaintenanceBill);
+        }
+      }
+
+      // 2. Deterministic calculations against live server state
+      const nextSeq = counterSnap.exists()
+        ? Math.max(1, Number(counterSnap.data().lastSeq || 0) + 1)
+        : fallbackMaxSeq + 1;
+      const receiptNo = formatSequentialReceiptNumber(todayStr, nextSeq);
+      finalReceiptNo = receiptNo;
+
+      const { allocations, unallocatedAmount } = allocatePaymentToBills(
+        livePayment.amount,
+        liveFlatBills
+      );
+      finalAllocations = allocations;
+      finalUnallocated = unallocatedAmount;
+      const allocatedTotal = allocations.reduce((sum, a) => sum + a.allocatedAmount, 0);
+
+      const lines = buildPaymentClearedJournalLines({
+        flatId: livePayment.flatId,
+        paymentMode: livePayment.paymentMode,
+        amount: livePayment.amount,
+        allocatedTotal,
+        unallocatedAmount,
+        paymentRef: livePayment.paymentRef,
+      });
+
+      const journalCheck = validateBalancedJournal(lines);
+      if (!journalCheck.valid) {
+        throw new Error(journalCheck.error || 'Unbalanced payment journal.');
+      }
+
+      // 3. ALL writes atomically inside the transaction
+      if (counterSnap.exists()) {
+        tx.update(counterRef, {
+          lastSeq: nextSeq,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(counterRef, {
+          counterId,
+          fyTag,
+          lastSeq: nextSeq,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      tx.update(paymentRef, {
+        verificationStatus: 'verified_cleared',
+        allocations,
+        unallocatedAmount,
+        verifiedByUid: params.actor.uid,
+        verifiedByName: clampStr(params.actor.name, 80) || 'Approver',
+        verifiedAtIso: nowIso,
+        receiptId,
+        receiptNo,
+        journalEntryId,
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.set(doc(db, 'receipts', receiptId), {
+        receiptId,
+        receiptNo,
+        paymentId: livePayment.paymentId,
+        flatId: livePayment.flatId,
+        ownerName: livePayment.ownerName,
+        amount: livePayment.amount,
+        paymentMode: livePayment.paymentMode,
+        paymentRef: livePayment.paymentRef,
+        allocations,
+        unallocatedAmount,
+        status: 'valid',
+        issuedByUid: params.actor.uid,
+        issuedByName: clampStr(params.actor.name, 80) || 'Approver',
+        issuedDate: todayStr,
+        cancelledReason: '',
+        residentUids: livePayment.residentUids.slice(0, 6),
+        committeeUids: livePayment.committeeUids.slice(0, 10),
+        createdAt: serverTimestamp(),
+      });
+
+      tx.set(doc(db, 'journalEntries', journalEntryId), {
+        entryId: journalEntryId,
+        entryDate: todayStr,
+        billingMonth,
+        entryType: 'payment_verified',
+        referenceType: 'payment',
+        referenceId: livePayment.paymentId,
+        description: clampStr(
+          `Verified ${livePayment.paymentMode} payment ${receiptNo} for ${livePayment.flatId}`,
+          240
+        ),
+        lines,
+        totalDebit: journalCheck.totalDebit,
+        totalCredit: journalCheck.totalCredit,
+        reversesEntryId: '',
+        postedByUid: params.actor.uid,
+        postedByName: clampStr(params.actor.name, 80) || 'Approver',
+        approvedByUid: params.actor.uid,
+        committeeUids: livePayment.committeeUids.slice(0, 10),
+        createdAt: serverTimestamp(),
+      });
+
+      updatedBillsMap.clear();
+      allocations.forEach((alloc) => {
+        const bill = liveFlatBills.find((b) => b.billId === alloc.billId);
+        if (!bill) return;
+        const nextAmountPaid = Math.min(bill.totalAmount, bill.amountPaid + alloc.allocatedAmount);
+        const nextStatus: BillStatus =
+          nextAmountPaid >= bill.totalAmount ? 'paid' : nextAmountPaid > 0 ? 'partial' : 'unpaid';
+        tx.update(doc(db, 'maintenanceBills', bill.billId), {
+          amountPaid: nextAmountPaid,
+          status: nextStatus,
+          paymentMode: livePayment.paymentMode,
+          paymentRef: livePayment.paymentRef,
+          receiptNo,
+          paidDate: todayStr,
+          updatedAt: serverTimestamp(),
+        });
+        updatedBillsMap.set(bill.billId, {
+          ...bill,
+          amountPaid: nextAmountPaid,
+          status: nextStatus,
+          paymentMode: livePayment.paymentMode,
+          paymentRef: livePayment.paymentRef,
+          receiptNo,
+          paidDate: todayStr,
+        });
+      });
+
+      const audit = buildAuditLogRecord({
+        eventType: livePayment.paymentMode === 'Cheque' ? 'cheque_cleared' : 'payment_verified',
+        actorUid: params.actor.uid,
+        actorName: params.actor.name,
+        actorRole: params.actor.role || 'committee',
+        targetType: 'payment',
+        targetId: livePayment.paymentId,
+        summary: `Verified ${livePayment.paymentMode} Rs.${livePayment.amount} for ${livePayment.flatId} -> Receipt ${receiptNo}`,
+        committeeUids: livePayment.committeeUids,
+      });
+      tx.set(doc(db, 'auditLogs', audit.logId), audit.data);
+    });
   } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('already been processed') ||
+        err.message.includes('Maker != Checker') ||
+        err.message.includes('Unbalanced'))
+    ) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, `payments/${params.payment.paymentId}`);
   }
-
-  await writeAuditLog({
-    eventType: params.payment.paymentMode === 'Cheque' ? 'cheque_cleared' : 'payment_verified',
-    actorUid: params.actor.uid,
-    actorName: params.actor.name,
-    actorRole: params.actor.role || 'committee',
-    targetType: 'payment',
-    targetId: params.payment.paymentId,
-    summary: `Verified ${params.payment.paymentMode} Rs.${params.payment.amount} for ${params.payment.flatId} -> Receipt ${receiptNo}`,
-    committeeUids: params.payment.committeeUids,
-  });
 
   const nextBills = params.allBills.map((b) => updatedBillsMap.get(b.billId) || b);
   const nextPayments = params.allPayments.map((p) =>
@@ -968,10 +1195,10 @@ export async function verifyAndClearPaymentTransaction(params: {
       ? {
           ...p,
           verificationStatus: 'verified_cleared' as const,
-          allocations,
-          unallocatedAmount,
+          allocations: finalAllocations,
+          unallocatedAmount: finalUnallocated,
           receiptId,
-          receiptNo,
+          receiptNo: finalReceiptNo,
           journalEntryId,
         }
       : p
@@ -986,7 +1213,7 @@ export async function verifyAndClearPaymentTransaction(params: {
     params.allJournals
   );
 
-  return { receiptNo, journalEntryId };
+  return { receiptNo: finalReceiptNo, journalEntryId };
 }
 
 export async function rejectPaymentTransaction(params: {
@@ -995,6 +1222,7 @@ export async function rejectPaymentTransaction(params: {
   actor: { uid: string; name: string; role: StaffRole | null };
   allBills: MaintenanceBill[];
 }): Promise<void> {
+  assertOnlineForFinancialWrite('payment rejection');
   const check = canActorApproveTransaction({
     actorUid: params.actor.uid,
     actorRole: params.actor.role,
@@ -1010,44 +1238,82 @@ export async function rejectPaymentTransaction(params: {
     throw new Error('Please provide a reason for rejecting this payment submission.');
   }
 
-  const batch = writeBatch(db);
-  batch.update(doc(db, 'payments', params.payment.paymentId), {
-    verificationStatus: 'rejected',
-    verifiedByUid: params.actor.uid,
-    verifiedByName: clampStr(params.actor.name, 80) || 'Approver',
-    verifiedAtIso: new Date().toISOString(),
-    rejectionOrBounceReason: cleanReason,
-    updatedAt: serverTimestamp(),
-  });
+  try {
+    await runTransaction(db, async (tx) => {
+      const paymentRef = doc(db, 'payments', params.payment.paymentId);
+      const paymentSnap = await tx.get(paymentRef);
+      if (!paymentSnap.exists()) {
+        throw new Error('Payment record no longer exists.');
+      }
+      const livePayment = paymentSnap.data() as SocietyPayment;
+      if (
+        livePayment.verificationStatus !== 'submitted_unverified' &&
+        livePayment.verificationStatus !== 'pending_clearance'
+      ) {
+        throw new Error('This payment has already been processed.');
+      }
 
-  // Restore any bill stuck in pending_verification back to unpaid/partial
-  params.payment.allocations.forEach((alloc) => {
-    const bill = params.allBills.find((b) => b.billId === alloc.billId);
-    if (bill && bill.status === 'pending_verification') {
-      batch.update(doc(db, 'maintenanceBills', bill.billId), {
-        status: bill.amountPaid > 0 ? 'partial' : 'unpaid',
-        paymentRef: '',
+      const refKey = normalizePaymentRefKey(livePayment.paymentRef || livePayment.chequeNumber || '');
+      const refLockRef = refKey ? doc(db, 'paymentRefs', refKey) : null;
+      const refLockSnap = refLockRef ? await tx.get(refLockRef) : null;
+
+      const liveBillsToRestore: MaintenanceBill[] = [];
+      for (const alloc of livePayment.allocations || []) {
+        const bSnap = await tx.get(doc(db, 'maintenanceBills', alloc.billId));
+        if (bSnap.exists()) {
+          liveBillsToRestore.push(bSnap.data() as MaintenanceBill);
+        }
+      }
+
+      tx.update(paymentRef, {
+        verificationStatus: 'rejected',
+        verifiedByUid: params.actor.uid,
+        verifiedByName: clampStr(params.actor.name, 80) || 'Approver',
+        verifiedAtIso: new Date().toISOString(),
+        rejectionOrBounceReason: cleanReason,
         updatedAt: serverTimestamp(),
       });
-    }
-  });
 
-  try {
-    await batch.commit();
+      if (
+        refLockRef &&
+        refLockSnap?.exists() &&
+        refLockSnap.data().status === 'active' &&
+        refLockSnap.data().paymentId === livePayment.paymentId
+      ) {
+        tx.update(refLockRef, {
+          status: 'released',
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      liveBillsToRestore.forEach((bill) => {
+        if (bill.status === 'pending_verification') {
+          tx.update(doc(db, 'maintenanceBills', bill.billId), {
+            status: bill.amountPaid > 0 ? 'partial' : 'unpaid',
+            paymentRef: '',
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
+
+      const audit = buildAuditLogRecord({
+        eventType: 'payment_rejected',
+        actorUid: params.actor.uid,
+        actorName: params.actor.name,
+        actorRole: params.actor.role || 'committee',
+        targetType: 'payment',
+        targetId: livePayment.paymentId,
+        summary: `Rejected ${livePayment.paymentMode} Rs.${livePayment.amount} (${livePayment.flatId}): ${cleanReason}`,
+        committeeUids: livePayment.committeeUids,
+      });
+      tx.set(doc(db, 'auditLogs', audit.logId), audit.data);
+    });
   } catch (err) {
+    if (err instanceof Error && err.message.includes('already been processed')) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.UPDATE, `payments/${params.payment.paymentId}`);
   }
-
-  await writeAuditLog({
-    eventType: 'payment_rejected',
-    actorUid: params.actor.uid,
-    actorName: params.actor.name,
-    actorRole: params.actor.role || 'committee',
-    targetType: 'payment',
-    targetId: params.payment.paymentId,
-    summary: `Rejected ${params.payment.paymentMode} Rs.${params.payment.amount} (${params.payment.flatId}): ${cleanReason}`,
-    committeeUids: params.payment.committeeUids,
-  });
 }
 
 export async function bounceOrReversePaymentTransaction(params: {
@@ -1062,114 +1328,183 @@ export async function bounceOrReversePaymentTransaction(params: {
   config: BuildingConfig | null;
   currentMonth: string;
 }): Promise<void> {
+  assertOnlineForFinancialWrite('payment reversal');
   const cleanReason = clampStr(params.reason, 300);
   if (cleanReason.length < 3) {
     throw new Error('Please enter a bounce or reversal reason (min 3 characters).');
   }
 
   const nextStatus = params.payment.paymentMode === 'Cheque' ? 'bounced' : 'reversed';
-  const wasCleared = params.payment.verificationStatus === 'verified_cleared';
   const todayStr = new Date().toISOString().slice(0, 10);
   const billingMonth = todayStr.slice(0, 7);
-  const reversalJournalEntryId = wasCleared
-    ? `je_rev_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`
-    : '';
-
-  const batch = writeBatch(db);
-  batch.update(doc(db, 'payments', params.payment.paymentId), {
-    verificationStatus: nextStatus,
-    rejectionOrBounceReason: cleanReason,
-    reversalJournalEntryId,
-    updatedAt: serverTimestamp(),
-  });
-
+  let finalReversalJournalId = '';
   const updatedBillsMap = new Map<string, MaintenanceBill>();
 
-  if (wasCleared) {
-    const allocatedTotal = params.payment.allocations.reduce((s, a) => s + a.allocatedAmount, 0);
-    const revLines = buildPaymentReversalJournalLines({
-      flatId: params.payment.flatId,
-      paymentMode: params.payment.paymentMode,
-      amount: params.payment.amount,
-      allocatedTotal,
-      unallocatedAmount: params.payment.unallocatedAmount || 0,
-      reason: cleanReason,
-    });
-    const jCheck = validateBalancedJournal(revLines);
-    if (!jCheck.valid) {
-      throw new Error(jCheck.error || 'Unbalanced reversal journal.');
-    }
+  try {
+    await runTransaction(db, async (tx) => {
+      const paymentRef = doc(db, 'payments', params.payment.paymentId);
+      const paymentSnap = await tx.get(paymentRef);
+      if (!paymentSnap.exists()) {
+        throw new Error('Payment record no longer exists.');
+      }
+      const livePayment = paymentSnap.data() as SocietyPayment;
+      if (
+        livePayment.verificationStatus !== 'pending_clearance' &&
+        livePayment.verificationStatus !== 'verified_cleared'
+      ) {
+        throw new Error('Only pending cheques or verified cleared payments can be bounced/reversed.');
+      }
 
-    batch.set(doc(db, 'journalEntries', reversalJournalEntryId), {
-      entryId: reversalJournalEntryId,
-      entryDate: todayStr,
-      billingMonth,
-      entryType: 'payment_reversal',
-      referenceType: 'payment',
-      referenceId: params.payment.paymentId,
-      description: clampStr(
-        `Reversal (${nextStatus}) of ${params.payment.paymentMode} ${params.payment.receiptNo || params.payment.paymentId}: ${cleanReason}`,
-        240
-      ),
-      lines: revLines,
-      totalDebit: jCheck.totalDebit,
-      totalCredit: jCheck.totalCredit,
-      reversesEntryId: params.payment.journalEntryId || '',
-      postedByUid: params.actor.uid,
-      postedByName: clampStr(params.actor.name, 80) || 'Approver',
-      approvedByUid: params.actor.uid,
-      committeeUids: params.payment.committeeUids.slice(0, 10),
-      createdAt: serverTimestamp(),
-    });
+      const wasCleared = livePayment.verificationStatus === 'verified_cleared';
+      if (wasCleared && livePayment.verifiedByUid && livePayment.verifiedByUid === params.actor.uid) {
+        throw new Error(
+          'Maker != Checker Policy: Another independent approver must reverse a payment that you verified.'
+        );
+      }
+      if (
+        !wasCleared &&
+        (livePayment.createdByUid === params.actor.uid || livePayment.payerUid === params.actor.uid)
+      ) {
+        throw new Error(
+          'Maker != Checker Policy: Another independent approver must mark a pending cheque bounced.'
+        );
+      }
 
-    if (params.payment.receiptId) {
-      batch.update(doc(db, 'receipts', params.payment.receiptId), {
-        status: 'cancelled_bounced',
-        cancelledReason: cleanReason,
-      });
-    }
+      const refKey = normalizePaymentRefKey(livePayment.paymentRef || livePayment.chequeNumber || '');
+      const refLockRef = refKey ? doc(db, 'paymentRefs', refKey) : null;
+      const refLockSnap = refLockRef ? await tx.get(refLockRef) : null;
 
-    params.payment.allocations.forEach((alloc) => {
-      const bill = params.allBills.find((b) => b.billId === alloc.billId);
-      if (!bill) return;
-      const restoredPaid = Math.max(0, bill.amountPaid - alloc.allocatedAmount);
-      const restoredStatus: BillStatus =
-        restoredPaid >= bill.totalAmount ? 'paid' : restoredPaid > 0 ? 'partial' : 'unpaid';
-      batch.update(doc(db, 'maintenanceBills', bill.billId), {
-        amountPaid: restoredPaid,
-        status: restoredStatus,
-        receiptNo: restoredPaid === 0 ? '' : bill.receiptNo,
+      const liveTargetBills: MaintenanceBill[] = [];
+      if (wasCleared) {
+        for (const alloc of livePayment.allocations || []) {
+          const bSnap = await tx.get(doc(db, 'maintenanceBills', alloc.billId));
+          if (bSnap.exists()) {
+            liveTargetBills.push(bSnap.data() as MaintenanceBill);
+          }
+        }
+      }
+
+      const reversalJournalEntryId = wasCleared
+        ? `je_rev_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`
+        : '';
+      finalReversalJournalId = reversalJournalEntryId;
+
+      tx.update(paymentRef, {
+        verificationStatus: nextStatus,
+        rejectionOrBounceReason: cleanReason,
+        reversalJournalEntryId,
         updatedAt: serverTimestamp(),
       });
-      updatedBillsMap.set(bill.billId, {
-        ...bill,
-        amountPaid: restoredPaid,
-        status: restoredStatus,
-      });
-    });
-  }
 
-  try {
-    await batch.commit();
+      if (
+        refLockRef &&
+        refLockSnap?.exists() &&
+        refLockSnap.data().status === 'active' &&
+        refLockSnap.data().paymentId === livePayment.paymentId
+      ) {
+        tx.update(refLockRef, {
+          status: 'released',
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      updatedBillsMap.clear();
+      if (wasCleared) {
+        const allocatedTotal = livePayment.allocations.reduce((s, a) => s + a.allocatedAmount, 0);
+        const revLines = buildPaymentReversalJournalLines({
+          flatId: livePayment.flatId,
+          paymentMode: livePayment.paymentMode,
+          amount: livePayment.amount,
+          allocatedTotal,
+          unallocatedAmount: livePayment.unallocatedAmount || 0,
+          reason: cleanReason,
+        });
+        const jCheck = validateBalancedJournal(revLines);
+        if (!jCheck.valid) {
+          throw new Error(jCheck.error || 'Unbalanced reversal journal.');
+        }
+
+        tx.set(doc(db, 'journalEntries', reversalJournalEntryId), {
+          entryId: reversalJournalEntryId,
+          entryDate: todayStr,
+          billingMonth,
+          entryType: 'payment_reversal',
+          referenceType: 'payment',
+          referenceId: livePayment.paymentId,
+          description: clampStr(
+            `Reversal (${nextStatus}) of ${livePayment.paymentMode} ${livePayment.receiptNo || livePayment.paymentId}: ${cleanReason}`,
+            240
+          ),
+          lines: revLines,
+          totalDebit: jCheck.totalDebit,
+          totalCredit: jCheck.totalCredit,
+          reversesEntryId: livePayment.journalEntryId || '',
+          postedByUid: params.actor.uid,
+          postedByName: clampStr(params.actor.name, 80) || 'Approver',
+          approvedByUid: params.actor.uid,
+          committeeUids: livePayment.committeeUids.slice(0, 10),
+          createdAt: serverTimestamp(),
+        });
+
+        if (livePayment.receiptId) {
+          tx.update(doc(db, 'receipts', livePayment.receiptId), {
+            status: 'cancelled_bounced',
+            cancelledReason: cleanReason,
+          });
+        }
+
+        livePayment.allocations.forEach((alloc) => {
+          const bill = liveTargetBills.find((b) => b.billId === alloc.billId);
+          if (!bill) return;
+          const restoredPaid = Math.max(0, bill.amountPaid - alloc.allocatedAmount);
+          const restoredStatus: BillStatus =
+            restoredPaid >= bill.totalAmount ? 'paid' : restoredPaid > 0 ? 'partial' : 'unpaid';
+          tx.update(doc(db, 'maintenanceBills', bill.billId), {
+            amountPaid: restoredPaid,
+            status: restoredStatus,
+            receiptNo: restoredPaid === 0 ? '' : bill.receiptNo,
+            updatedAt: serverTimestamp(),
+          });
+          updatedBillsMap.set(bill.billId, {
+            ...bill,
+            amountPaid: restoredPaid,
+            status: restoredStatus,
+          });
+        });
+      }
+
+      const audit = buildAuditLogRecord({
+        eventType: 'cheque_bounced',
+        actorUid: params.actor.uid,
+        actorName: params.actor.name,
+        actorRole: params.actor.role || 'committee',
+        targetType: 'payment',
+        targetId: livePayment.paymentId,
+        summary: `Marked ${livePayment.paymentMode} Rs.${livePayment.amount} (${livePayment.flatId}) as ${nextStatus}: ${cleanReason}`,
+        committeeUids: livePayment.committeeUids,
+      });
+      tx.set(doc(db, 'auditLogs', audit.logId), audit.data);
+    });
   } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('Maker != Checker') ||
+        err.message.includes('Only pending cheques') ||
+        err.message.includes('Unbalanced'))
+    ) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, `payments/${params.payment.paymentId}`);
   }
-
-  await writeAuditLog({
-    eventType: 'cheque_bounced',
-    actorUid: params.actor.uid,
-    actorName: params.actor.name,
-    actorRole: params.actor.role || 'committee',
-    targetType: 'payment',
-    targetId: params.payment.paymentId,
-    summary: `Marked ${params.payment.paymentMode} Rs.${params.payment.amount} (${params.payment.flatId}) as ${nextStatus}: ${cleanReason}`,
-    committeeUids: params.payment.committeeUids,
-  });
 
   const nextBills = params.allBills.map((b) => updatedBillsMap.get(b.billId) || b);
   const nextPayments = params.allPayments.map((p) =>
     p.paymentId === params.payment.paymentId
-      ? { ...p, verificationStatus: nextStatus as SocietyPayment['verificationStatus'], reversalJournalEntryId }
+      ? {
+          ...p,
+          verificationStatus: nextStatus as SocietyPayment['verificationStatus'],
+          reversalJournalEntryId: finalReversalJournalId,
+        }
       : p
   );
   await syncBuildingSummary(
@@ -1192,6 +1527,7 @@ export async function rejectLegacyBillUtr(
   actor: { uid: string; name: string; role: StaffRole | null },
   committeeUids: string[]
 ): Promise<void> {
+  assertOnlineForFinancialWrite('UTR rejection');
   const check = canActorApproveTransaction({
     actorUid: actor.uid,
     actorRole: actor.role,
@@ -1203,18 +1539,7 @@ export async function rejectLegacyBillUtr(
   }
 
   const nextStatus: BillStatus = bill.amountPaid > 0 ? 'partial' : 'unpaid';
-  try {
-    await updateDoc(doc(db, 'maintenanceBills', bill.billId), {
-      status: nextStatus,
-      paymentRef: '',
-      paymentMode: bill.amountPaid > 0 ? bill.paymentMode : '',
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `maintenanceBills/${bill.billId}`);
-  }
-
-  await writeAuditLog({
+  const audit = buildAuditLogRecord({
     eventType: 'payment_rejected',
     actorUid: actor.uid,
     actorName: actor.name,
@@ -1224,6 +1549,21 @@ export async function rejectLegacyBillUtr(
     summary: `Rejected UTR claim "${bill.paymentRef}" on ${bill.flatId} (${bill.billingMonth}): ${clampStr(reason, 180)}`,
     committeeUids,
   });
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'maintenanceBills', bill.billId), {
+    status: nextStatus,
+    paymentRef: '',
+    paymentMode: bill.amountPaid > 0 ? bill.paymentMode : '',
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'auditLogs', audit.logId), audit.data);
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `maintenanceBills/${bill.billId}`);
+  }
 }
 
 export async function recordAdminBillPayment(
@@ -1245,6 +1585,7 @@ export async function recordAdminBillPayment(
   allPayments: SocietyPayment[] = [],
   allJournals: JournalEntry[] = []
 ): Promise<void> {
+  assertOnlineForFinancialWrite('bill payment update');
   if (bill.status === 'pending_verification' && actor) {
     const check = canActorApproveTransaction({
       actorUid: actor.uid,
@@ -1294,14 +1635,10 @@ export async function recordAdminBillPayment(
     updatedAt: serverTimestamp(),
   };
 
-  try {
-    await updateDoc(doc(db, 'maintenanceBills', bill.billId), updateFields);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `maintenanceBills/${bill.billId}`);
-  }
-
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'maintenanceBills', bill.billId), updateFields);
   if (actor) {
-    await writeAuditLog({
+    const audit = buildAuditLogRecord({
       eventType: 'payment_verified',
       actorUid: actor.uid,
       actorName: actor.name,
@@ -1311,6 +1648,13 @@ export async function recordAdminBillPayment(
       summary: `Updated bill ${bill.flatId} (${bill.billingMonth}): status=${computedStatus}, paid=Rs.${amountPaid}`,
       committeeUids: bill.committeeUids,
     });
+    batch.set(doc(db, 'auditLogs', audit.logId), audit.data);
+  }
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `maintenanceBills/${bill.billId}`);
   }
 
   const nextBills = allBills.map((b) =>
@@ -1324,6 +1668,7 @@ export async function submitResidentBillPaymentRef(
   paymentMode: 'UPI' | 'Bank Transfer' | 'Cheque',
   paymentRef: string
 ): Promise<void> {
+  assertOnlineForFinancialWrite('payment reference submission');
   const cleanRef = clampStr(paymentRef, 80);
   if (cleanRef.length < 4) {
     throw new Error('Please enter a valid UTR / Transaction Reference (at least 4 characters).');
@@ -1360,6 +1705,7 @@ export async function createSocietyExpense(
     committeeUids: string[];
   }
 ): Promise<string> {
+  assertOnlineForFinancialWrite('expense creation');
   const expenseId = `exp_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
   const billingMonth = payload.date.slice(0, 7);
   const amount = Math.max(1, Math.min(5000000, Math.round(Number(payload.amount) || 0)));
@@ -1394,13 +1740,7 @@ export async function createSocietyExpense(
     updatedAt: serverTimestamp(),
   };
 
-  try {
-    await setDoc(doc(db, 'expenses', expenseId), docData);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `expenses/${expenseId}`);
-  }
-
-  await writeAuditLog({
+  const audit = buildAuditLogRecord({
     eventType: 'expense_submitted',
     actorUid: payload.recordedByUid,
     actorName: payload.recordedByName,
@@ -1411,10 +1751,21 @@ export async function createSocietyExpense(
     committeeUids: payload.committeeUids,
   });
 
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'expenses', expenseId), docData);
+  batch.set(doc(db, 'auditLogs', audit.logId), audit.data);
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `expenses/${expenseId}`);
+  }
+
   return expenseId;
 }
 
 export async function submitDraftExpense(expense: SocietyExpense): Promise<void> {
+  assertOnlineForFinancialWrite('expense submission');
   try {
     await updateDoc(doc(db, 'expenses', expense.expenseId), {
       status: 'submitted',
@@ -1431,6 +1782,7 @@ export async function reviewSocietyExpense(
   reason: string,
   actor: { uid: string; name: string; role: StaffRole | null }
 ): Promise<void> {
+  assertOnlineForFinancialWrite('expense review');
   const check = canActorApproveTransaction({
     actorUid: actor.uid,
     actorRole: actor.role,
@@ -1444,20 +1796,7 @@ export async function reviewSocietyExpense(
     throw new Error('Please enter a reason when rejecting an expense.');
   }
 
-  try {
-    await updateDoc(doc(db, 'expenses', expense.expenseId), {
-      status: decision,
-      approvedByUid: actor.uid,
-      approvedByName: clampStr(actor.name, 80) || 'Approver',
-      approvedAtIso: new Date().toISOString(),
-      rejectionReason: decision === 'rejected' ? clampStr(reason, 300) : '',
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `expenses/${expense.expenseId}`);
-  }
-
-  await writeAuditLog({
+  const audit = buildAuditLogRecord({
     eventType: decision === 'approved' ? 'expense_approved' : 'expense_rejected',
     actorUid: actor.uid,
     actorName: actor.name,
@@ -1469,6 +1808,23 @@ export async function reviewSocietyExpense(
     }`,
     committeeUids: expense.committeeUids,
   });
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'expenses', expense.expenseId), {
+    status: decision,
+    approvedByUid: actor.uid,
+    approvedByName: clampStr(actor.name, 80) || 'Approver',
+    approvedAtIso: new Date().toISOString(),
+    rejectionReason: decision === 'rejected' ? clampStr(reason, 300) : '',
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'auditLogs', audit.logId), audit.data);
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `expenses/${expense.expenseId}`);
+  }
 }
 
 export async function markSocietyExpensePaid(params: {
@@ -1483,6 +1839,7 @@ export async function markSocietyExpensePaid(params: {
   config: BuildingConfig | null;
   currentMonth: string;
 }): Promise<string> {
+  assertOnlineForFinancialWrite('expense disbursement');
   if (getEffectiveExpenseStatus(params.expense) !== 'approved') {
     throw new Error('Only an approved expense can be marked as paid.');
   }
@@ -1499,6 +1856,17 @@ export async function markSocietyExpensePaid(params: {
   const nowIso = new Date().toISOString();
   const todayStr = nowIso.slice(0, 10);
   const journalEntryId = `je_exp_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+
+  const audit = buildAuditLogRecord({
+    eventType: 'expense_paid',
+    actorUid: params.actor.uid,
+    actorName: params.actor.name,
+    actorRole: params.actor.role || 'committee',
+    targetType: 'expense',
+    targetId: params.expense.expenseId,
+    summary: `Paid approved expense "${params.expense.title}" Rs.${params.expense.amount} via ${params.expense.paymentMode}`,
+    committeeUids: params.expense.committeeUids,
+  });
 
   const batch = writeBatch(db);
   batch.update(doc(db, 'expenses', params.expense.expenseId), {
@@ -1529,23 +1897,13 @@ export async function markSocietyExpensePaid(params: {
     committeeUids: params.expense.committeeUids.slice(0, 10),
     createdAt: serverTimestamp(),
   });
+  batch.set(doc(db, 'auditLogs', audit.logId), audit.data);
 
   try {
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `expenses/${params.expense.expenseId}`);
   }
-
-  await writeAuditLog({
-    eventType: 'expense_paid',
-    actorUid: params.actor.uid,
-    actorName: params.actor.name,
-    actorRole: params.actor.role || 'committee',
-    targetType: 'expense',
-    targetId: params.expense.expenseId,
-    summary: `Paid approved expense "${params.expense.title}" Rs.${params.expense.amount} via ${params.expense.paymentMode}`,
-    committeeUids: params.expense.committeeUids,
-  });
 
   const nextExpenses = params.allExpenses.map((e) =>
     e.expenseId === params.expense.expenseId
@@ -1577,9 +1935,15 @@ export async function reverseSocietyExpense(params: {
   config: BuildingConfig | null;
   currentMonth: string;
 }): Promise<void> {
+  assertOnlineForFinancialWrite('expense reversal');
   const cleanReason = clampStr(params.reason, 300);
   if (cleanReason.length < 3) {
     throw new Error('Please provide a reason (at least 3 characters) to reverse this paid expense.');
+  }
+  if (params.expense.paidByUid && params.expense.paidByUid === params.actor.uid) {
+    throw new Error(
+      'Maker != Checker Policy: Another independent approver must reverse an expense that you marked paid.'
+    );
   }
 
   const lines = buildExpenseReversalJournalLines(params.expense, cleanReason);
@@ -1590,6 +1954,17 @@ export async function reverseSocietyExpense(params: {
 
   const todayStr = new Date().toISOString().slice(0, 10);
   const reversalJournalEntryId = `je_exprev_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+
+  const audit = buildAuditLogRecord({
+    eventType: 'expense_reversed',
+    actorUid: params.actor.uid,
+    actorName: params.actor.name,
+    actorRole: params.actor.role || 'committee',
+    targetType: 'expense',
+    targetId: params.expense.expenseId,
+    summary: `Reversed paid expense "${params.expense.title}" Rs.${params.expense.amount}: ${cleanReason}`,
+    committeeUids: params.expense.committeeUids,
+  });
 
   const batch = writeBatch(db);
   batch.update(doc(db, 'expenses', params.expense.expenseId), {
@@ -1617,23 +1992,13 @@ export async function reverseSocietyExpense(params: {
     committeeUids: params.expense.committeeUids.slice(0, 10),
     createdAt: serverTimestamp(),
   });
+  batch.set(doc(db, 'auditLogs', audit.logId), audit.data);
 
   try {
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `expenses/${params.expense.expenseId}`);
   }
-
-  await writeAuditLog({
-    eventType: 'expense_reversed',
-    actorUid: params.actor.uid,
-    actorName: params.actor.name,
-    actorRole: params.actor.role || 'committee',
-    targetType: 'expense',
-    targetId: params.expense.expenseId,
-    summary: `Reversed paid expense "${params.expense.title}" Rs.${params.expense.amount}: ${cleanReason}`,
-    committeeUids: params.expense.committeeUids,
-  });
 
   const nextExpenses = params.allExpenses.map((e) =>
     e.expenseId === params.expense.expenseId
@@ -1798,19 +2163,6 @@ export async function submitBuildingAccessRequest(
         updatedAt: serverTimestamp(),
       });
     } else {
-      let routingUids: string[] = [];
-      try {
-        const routingSnap = await getDoc(doc(db, 'building', 'routing'));
-        if (routingSnap.exists()) {
-          const data = routingSnap.data() as { committeeUids?: string[] };
-          if (Array.isArray(data.committeeUids)) {
-            routingUids = data.committeeUids.slice(0, 10);
-          }
-        }
-      } catch {
-        // Fallback when routing doc not initialized yet
-      }
-
       await setDoc(ref, {
         uid: user.uid,
         email: clampStr(user.email || '', 120),
@@ -1820,7 +2172,7 @@ export async function submitBuildingAccessRequest(
         phone: clampStr(payload.phone, 20),
         note: clampStr(payload.note, 240),
         status: 'pending',
-        committeeUids: routingUids,
+        committeeUids: [],
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1886,14 +2238,8 @@ export async function approveBuildingAccessRequest(
     });
   });
 
-  try {
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `members/${req.uid}`);
-  }
-
   if (actor) {
-    await writeAuditLog({
+    const audit = buildAuditLogRecord({
       eventType: 'member_approved',
       actorUid: actor.uid,
       actorName: actor.name,
@@ -1903,6 +2249,13 @@ export async function approveBuildingAccessRequest(
       summary: `Approved ${req.name} (${req.memberType}) for Flat ${req.requestedFlatId}`,
       committeeUids: safeCommittee,
     });
+    batch.set(doc(db, 'auditLogs', audit.logId), audit.data);
+  }
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `members/${req.uid}`);
   }
 }
 
@@ -1957,14 +2310,8 @@ export async function revokeMemberAccess(
     });
   });
 
-  try {
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `members/${member.uid}`);
-  }
-
   if (actor) {
-    await writeAuditLog({
+    const audit = buildAuditLogRecord({
       eventType: 'member_revoked',
       actorUid: actor.uid,
       actorName: actor.name,
@@ -1974,11 +2321,18 @@ export async function revokeMemberAccess(
       summary: `Revoked access for ${member.name} (Flat ${member.flatId})`,
       committeeUids: member.committeeUids,
     });
+    batch.set(doc(db, 'auditLogs', audit.logId), audit.data);
+  }
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `members/${member.uid}`);
   }
 }
 
 // -----------------------------------------------------------------------------
-// Split Public & Private Building Settings
+// Split Public & Private Building Settings (Role-Scoped + Opening Balance Lock)
 // -----------------------------------------------------------------------------
 export async function updateBuildingSettings(
   config: Omit<BuildingConfig, 'updatedAt'>,
@@ -1988,8 +2342,17 @@ export async function updateBuildingSettings(
   currentMonth: string,
   actor?: { uid: string; name: string; role: StaffRole | null },
   payments: SocietyPayment[] = [],
-  journalEntries: JournalEntry[] = []
+  journalEntries: JournalEntry[] = [],
+  options?: { lockOpeningBalances?: boolean }
 ): Promise<void> {
+  assertOnlineForFinancialWrite('society configuration update');
+
+  const allowGov = !actor || canApproveGovernanceRole(actor.role);
+  const allowFin = !actor || canApproveFinanceRole(actor.role);
+  if (!allowGov && !allowFin) {
+    throw new Error('Only Secretary, Treasurer, or App Owner can update society settings.');
+  }
+
   const safeCommittee = config.committeeUids.slice(0, 10);
   const publicPayload: Omit<BuildingPublicConfig, 'updatedAt'> = {
     buildingName: clampStr(config.buildingName, 80) || DEFAULT_SOCIETY_NAME,
@@ -2002,6 +2365,52 @@ export async function updateBuildingSettings(
     allowBankTransferDisplay: Boolean(config.allowBankTransferDisplay),
   };
 
+  let existingPrivate: BuildingPrivateConfig | null = null;
+  if (allowFin) {
+    try {
+      const privSnap = await getDoc(doc(db, 'building', 'privateConfig'));
+      if (privSnap.exists()) {
+        existingPrivate = privSnap.data() as BuildingPrivateConfig;
+      }
+    } catch {
+      existingPrivate = null;
+    }
+  }
+
+  const alreadyLockedAt = existingPrivate?.openingBalanceLockedAt || config.openingBalanceLockedAt || '';
+  const alreadyLockedBy =
+    existingPrivate?.openingBalanceLockedByUid || config.openingBalanceLockedByUid || '';
+
+  const requestedOpeningBank = Math.max(
+    -100000000,
+    Math.min(500000000, Number(config.openingBankBalance) || 0)
+  );
+  const requestedOpeningCash = Math.max(
+    -10000000,
+    Math.min(50000000, Number(config.openingCashBalance) || 0)
+  );
+
+  // Respect immutable opening balance lock once established
+  const effectiveOpeningBank = alreadyLockedAt
+    ? existingPrivate?.openingBankBalance ?? requestedOpeningBank
+    : requestedOpeningBank;
+  const effectiveOpeningCash = alreadyLockedAt
+    ? existingPrivate?.openingCashBalance ?? requestedOpeningCash
+    : requestedOpeningCash;
+
+  const hasOpeningJournal = journalEntries.some((j) => j.entryType === 'opening_balance');
+  const shouldPostOpeningJournal =
+    allowFin &&
+    !alreadyLockedAt &&
+    !hasOpeningJournal &&
+    Boolean(actor) &&
+    (effectiveOpeningBank > 0 || effectiveOpeningCash > 0);
+
+  const shouldLockNow =
+    !alreadyLockedAt && (Boolean(options?.lockOpeningBalances) || shouldPostOpeningJournal);
+  const finalLockedAt = alreadyLockedAt || (shouldLockNow ? new Date().toISOString() : '');
+  const finalLockedBy = alreadyLockedBy || (shouldLockNow ? actor?.uid || '' : '');
+
   const privatePayload: Omit<BuildingPrivateConfig, 'updatedAt'> = {
     bankName: clampStr(config.bankName, 100),
     accountNumber: clampStr(config.accountNumber, 40),
@@ -2013,8 +2422,10 @@ export async function updateBuildingSettings(
     repairFundAmount: Math.max(0, Math.min(50000, Number(config.repairFundAmount) || 0)),
     applyNonOccupancyCharge: Boolean(config.applyNonOccupancyCharge),
     nonOccupancyPercent: Math.max(0, Math.min(10, Number(config.nonOccupancyPercent) || 0)),
-    openingBankBalance: Math.max(-100000000, Math.min(500000000, Number(config.openingBankBalance) || 0)),
-    openingCashBalance: Math.max(-10000000, Math.min(50000000, Number(config.openingCashBalance) || 0)),
+    openingBankBalance: effectiveOpeningBank,
+    openingCashBalance: effectiveOpeningCash,
+    openingBalanceLockedAt: finalLockedAt,
+    openingBalanceLockedByUid: finalLockedBy,
     initialized: config.initialized,
     committeeUids: safeCommittee,
   };
@@ -2041,30 +2452,28 @@ export async function updateBuildingSettings(
 
   try {
     const batch = writeBatch(db);
-    batch.set(doc(db, 'building', 'publicConfig'), {
-      ...publicPayload,
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'building', 'privateConfig'), {
-      ...privatePayload,
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'building', 'config'), {
-      ...legacyCompatConfig,
-      updatedAt: serverTimestamp(),
-    });
+    if (allowGov) {
+      batch.set(doc(db, 'building', 'publicConfig'), {
+        ...publicPayload,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (allowFin) {
+      batch.set(doc(db, 'building', 'privateConfig'), {
+        ...privatePayload,
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'building', 'config'), {
+        ...legacyCompatConfig,
+        updatedAt: serverTimestamp(),
+      });
+    }
     batch.set(doc(db, 'building', 'routing'), {
       committeeUids: safeCommittee,
       updatedAt: serverTimestamp(),
     });
 
-    // If no opening_balance journal exists yet and opening balances > 0, record controlled opening journal
-    const hasOpeningJournal = journalEntries.some((j) => j.entryType === 'opening_balance');
-    if (
-      !hasOpeningJournal &&
-      actor &&
-      (privatePayload.openingBankBalance > 0 || privatePayload.openingCashBalance > 0)
-    ) {
+    if (shouldPostOpeningJournal && actor) {
       const openingLines = buildOpeningBalanceJournalLines(
         Math.max(0, privatePayload.openingBankBalance),
         Math.max(0, privatePayload.openingCashBalance)
@@ -2080,7 +2489,7 @@ export async function updateBuildingSettings(
           entryType: 'opening_balance',
           referenceType: 'config',
           referenceId: 'privateConfig',
-          description: 'Controlled Opening Fund Balance Journal',
+          description: 'Controlled Opening Fund Balance Journal (Locked)',
           lines: openingLines,
           totalDebit: jCheck.totalDebit,
           totalCredit: jCheck.totalCredit,
@@ -2094,22 +2503,35 @@ export async function updateBuildingSettings(
       }
     }
 
+    if (actor) {
+      const scopeLabel =
+        allowGov && allowFin
+          ? 'publicConfig+privateConfig'
+          : allowGov
+          ? 'publicConfig'
+          : 'privateConfig';
+      const audit = buildAuditLogRecord({
+        eventType: 'config_updated',
+        actorUid: actor.uid,
+        actorName: actor.name,
+        actorRole: actor.role || 'committee',
+        targetType: 'buildingConfig',
+        targetId: scopeLabel,
+        summary: `Updated ${scopeLabel} (UPI: ${publicPayload.upiId || 'none'}, Maint: Rs.${privatePayload.defaultMaintenanceAmount}${
+          shouldLockNow ? ', opening balances locked' : ''
+        })`,
+        committeeUids: safeCommittee,
+      });
+      batch.set(doc(db, 'auditLogs', audit.logId), audit.data);
+    }
+
     await batch.commit();
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'building/publicConfig');
-  }
-
-  if (actor) {
-    await writeAuditLog({
-      eventType: 'config_updated',
-      actorUid: actor.uid,
-      actorName: actor.name,
-      actorRole: actor.role || 'committee',
-      targetType: 'buildingConfig',
-      targetId: 'publicConfig+privateConfig',
-      summary: `Updated society settings (UPI: ${publicPayload.upiId || 'none'}, Maint: Rs.${privatePayload.defaultMaintenanceAmount})`,
-      committeeUids: safeCommittee,
-    });
+    handleFirestoreError(
+      err,
+      OperationType.WRITE,
+      allowGov ? 'building/publicConfig' : 'building/privateConfig'
+    );
   }
 
   if (allFlats.length > 0) {
@@ -2414,6 +2836,7 @@ export async function archiveOlderSocietyRecords(params: {
   allBills: MaintenanceBill[];
   allExpenses: SocietyExpense[];
 }): Promise<{ billsArchived: number; expensesArchived: number }> {
+  assertOnlineForFinancialWrite('period snapshot archive');
   const preview = computeArchivePreview(params.allBills, params.allExpenses, params.cutoffMonth);
   const billsArchived = preview.eligibleBills.length;
   const expensesArchived = preview.eligibleExpenses.length;
@@ -2457,32 +2880,7 @@ export async function archiveOlderSocietyRecords(params: {
     exportExpensesCsv(preview.eligibleExpenses, `snapshot-before-${params.cutoffMonth}`);
   }
 
-  try {
-    await setDoc(doc(db, 'archives', archiveId), {
-      archiveId,
-      label: clampStr(params.label, 100) || `Snapshot before ${params.cutoffMonth}`,
-      cutoffMonth: params.cutoffMonth,
-      billsCount: billsArchived,
-      expensesCount: expensesArchived,
-      totalBilled: preview.totalBilled,
-      totalCollected: preview.totalCollected,
-      bankCollections: preview.bankCollections,
-      cashCollections: preview.cashCollections,
-      bankExpenses: preview.bankExpenses,
-      cashExpenses: preview.cashExpenses,
-      netDeltaBank: preview.netDeltaBank,
-      netDeltaCash: preview.netDeltaCash,
-      purged: false,
-      archivedByUid: params.actorUid,
-      archivedByName: clampStr(params.actorName, 80) || 'Committee Admin',
-      committeeUids: params.committeeUids.slice(0, 10),
-      createdAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `archives/${archiveId}`);
-  }
-
-  await writeAuditLog({
+  const audit = buildAuditLogRecord({
     eventType: 'archive_snapshot_created',
     actorUid: params.actorUid,
     actorName: params.actorName,
@@ -2492,6 +2890,35 @@ export async function archiveOlderSocietyRecords(params: {
     summary: `Created non-destructive period snapshot before ${params.cutoffMonth} (${billsArchived} bills, ${expensesArchived} expenses preserved)`,
     committeeUids: params.committeeUids,
   });
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'archives', archiveId), {
+    archiveId,
+    label: clampStr(params.label, 100) || `Snapshot before ${params.cutoffMonth}`,
+    cutoffMonth: params.cutoffMonth,
+    billsCount: billsArchived,
+    expensesCount: expensesArchived,
+    totalBilled: preview.totalBilled,
+    totalCollected: preview.totalCollected,
+    bankCollections: preview.bankCollections,
+    cashCollections: preview.cashCollections,
+    bankExpenses: preview.bankExpenses,
+    cashExpenses: preview.cashExpenses,
+    netDeltaBank: preview.netDeltaBank,
+    netDeltaCash: preview.netDeltaCash,
+    purged: false,
+    archivedByUid: params.actorUid,
+    archivedByName: clampStr(params.actorName, 80) || 'Committee Admin',
+    committeeUids: params.committeeUids.slice(0, 10),
+    createdAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'auditLogs', audit.logId), audit.data);
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `archives/${archiveId}`);
+  }
 
   return { billsArchived, expensesArchived };
 }

@@ -324,6 +324,84 @@ describe('Firestore Security Rules Hardening Verification (firestore.rules)', ()
     expect(noticesBlock).toContain('allow delete: if isValidId(noticeId) && canApproveGovernance();');
   });
 
+  it('enforces live revocation on all allow list rules, locks /building/routing, and binds receipts/journals atomically via getAfter', () => {
+    expect(rules).toContain('isCommitteeStaff() && request.auth.uid in existing().committeeUids');
+
+    const routingBlock = getMatchBlock('match /building/routing');
+    expect(routingBlock).toContain('allow get: if isCommitteeStaff();');
+    expect(routingBlock).not.toContain('allow get: if isVerifiedUser();');
+
+    const accessReqBlock = getMatchBlock('match /accessRequests/{uid}');
+    expect(accessReqBlock).toContain('allow list: if isCommitteeStaff();');
+    expect(accessReqBlock).toContain('incoming().committeeUids.size() == 0');
+
+    for (const col of [
+      'match /flats/{flatId}',
+      'match /maintenanceBills/{billId}',
+      'match /payments/{paymentId}',
+      'match /receipts/{receiptId}',
+      'match /complaints/{complaintId}',
+      'match /changeRequests/{requestId}',
+    ]) {
+      const block = getMatchBlock(col);
+      expect(block, `Expected live isApprovedMember() on allow list in ${col}`).toContain(
+        '|| (isApprovedMember() &&'
+      );
+    }
+
+    const receiptsBlock = getMatchBlock('match /receipts/{receiptId}');
+    expect(receiptsBlock).toContain('getAfter(/databases/$(database)/documents/payments/$(incoming().paymentId)).data.verificationStatus == \'verified_cleared\'');
+
+    const journalsBlock = getMatchBlock('match /journalEntries/{entryId}');
+    expect(journalsBlock).toContain('getAfter(/databases/$(database)/documents/payments/$(incoming().referenceId)).data.journalEntryId == entryId');
+    expect(journalsBlock).toContain('getAfter(/databases/$(database)/documents/expenses/$(incoming().referenceId)).data.journalEntryId == entryId');
+
+    const paymentsBlock = getMatchBlock('match /payments/{paymentId}');
+    expect(paymentsBlock).toContain('request.auth.uid != existing().verifiedByUid');
+
+    const expensesBlock = getMatchBlock('match /expenses/{expenseId}');
+    expect(expensesBlock).toContain('request.auth.uid != existing().paidByUid');
+  });
+
+  it('enforces Priority 2 & 3 atomic counters, paymentRef uniqueness locks, opening balance lock, and Secretary vs Treasurer separation', () => {
+    expect(rules).toContain("function canApproveFinance()");
+    expect(rules).toContain("data.role == 'treasurer'");
+    expect(rules).toContain("function canApproveGovernance()");
+    expect(rules).toContain("data.role == 'secretary'");
+
+    const publicBlock = getMatchBlock('match /building/publicConfig');
+    expect(publicBlock).toContain('allow create, update: if canApproveGovernance()');
+
+    const privateBlock = getMatchBlock('match /building/privateConfig');
+    expect(privateBlock).toContain('canApproveFinance()');
+    expect(privateBlock).toContain('incoming().openingBankBalance == existing().openingBankBalance');
+    expect(privateBlock).toContain('incoming().openingCashBalance == existing().openingCashBalance');
+    expect(privateBlock).toContain('incoming().openingBalanceLockedAt == existing().openingBalanceLockedAt');
+
+    const countersBlock = getMatchBlock('match /counters/{counterId}');
+    expect(countersBlock).toContain('canApproveFinance()');
+    expect(countersBlock).toContain('incoming().lastSeq == existing().lastSeq + 1');
+    expect(countersBlock).toContain('allow delete: if false;');
+
+    const paymentRefsBlock = getMatchBlock('match /paymentRefs/{refKey}');
+    expect(paymentRefsBlock).toContain("incoming().status == 'active'");
+    expect(paymentRefsBlock).toContain('canApproveFinance()');
+    expect(paymentRefsBlock).toContain("getAfter(/databases/$(database)/documents/payments/$(existing().paymentId)).data.verificationStatus in ['rejected', 'bounced', 'reversed']");
+    expect(paymentRefsBlock).toContain('allow delete: if false;');
+
+    const journalsBlock = getMatchBlock('match /journalEntries/{entryId}');
+    expect(journalsBlock).toContain("'bill_generated'");
+
+    const changeReqBlock = getMatchBlock('match /changeRequests/{requestId}');
+    expect(changeReqBlock).toContain('canApproveGovernance()');
+
+    const complaintsBlock = getMatchBlock('match /complaints/{complaintId}');
+    expect(complaintsBlock).toContain('canApproveGovernance()');
+
+    const archivesBlock = getMatchBlock('match /archives/{archiveId}');
+    expect(archivesBlock).toContain('canApproveFinance()');
+  });
+
   it('documents all 20 adversarial cases', () => {
     expect(ADVERSARIAL_SECURITY_CASES.length).toBe(20);
   });

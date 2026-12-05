@@ -76,7 +76,7 @@ export function canActorApproveTransaction(params: {
   if (!canApproveFinanceRole(params.actorRole)) {
     return {
       allowed: false,
-      reason: 'Only Secretary, Treasurer, or App Owner can approve financial transactions.',
+      reason: 'Only Treasurer or App Owner can approve financial transactions.',
     };
   }
   if (params.creatorUid && params.actorUid === params.creatorUid) {
@@ -96,6 +96,18 @@ export function canActorApproveTransaction(params: {
   return { allowed: true };
 }
 
+export function toPaise(rupees: number): number {
+  const num = Number(rupees);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round(num * 100);
+}
+
+export function fromPaise(paise: number): number {
+  const num = Number(paise);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round(num) / 100;
+}
+
 export interface JournalValidationResult {
   valid: boolean;
   totalDebit: number;
@@ -104,16 +116,16 @@ export interface JournalValidationResult {
 }
 
 /**
- * Enforces strict double-entry invariant: Total Debits == Total Credits > 0,
- * non-negative line amounts, valid Chart of Accounts codes.
+ * Enforces strict double-entry invariant using integer paise arithmetic:
+ * Total Debits (paise) === Total Credits (paise) > 0, non-negative finite line amounts, valid Chart of Accounts codes.
  */
 export function validateBalancedJournal(lines: JournalLine[]): JournalValidationResult {
   if (!Array.isArray(lines) || lines.length < 2) {
     return { valid: false, totalDebit: 0, totalCredit: 0, error: 'A journal entry requires at least 2 lines.' };
   }
 
-  let totalDebit = 0;
-  let totalCredit = 0;
+  let totalDebitPaise = 0;
+  let totalCreditPaise = 0;
 
   for (const line of lines) {
     if (!CHART_OF_ACCOUNTS[line.accountCode]) {
@@ -122,23 +134,25 @@ export function validateBalancedJournal(lines: JournalLine[]): JournalValidation
     if (line.debit < 0 || line.credit < 0 || !Number.isFinite(line.debit) || !Number.isFinite(line.credit)) {
       return { valid: false, totalDebit: 0, totalCredit: 0, error: 'Journal line amounts must be finite and non-negative.' };
     }
-    if (line.debit > 0 && line.credit > 0) {
+    const debitPaise = toPaise(line.debit);
+    const creditPaise = toPaise(line.credit);
+    if (debitPaise > 0 && creditPaise > 0) {
       return { valid: false, totalDebit: 0, totalCredit: 0, error: 'A journal line cannot contain both debit and credit.' };
     }
-    if (line.debit === 0 && line.credit === 0) {
+    if (debitPaise === 0 && creditPaise === 0) {
       return { valid: false, totalDebit: 0, totalCredit: 0, error: 'Zero-value journal lines are not permitted.' };
     }
-    totalDebit += line.debit;
-    totalCredit += line.credit;
+    totalDebitPaise += debitPaise;
+    totalCreditPaise += creditPaise;
   }
 
-  totalDebit = Math.round(totalDebit * 100) / 100;
-  totalCredit = Math.round(totalCredit * 100) / 100;
+  const totalDebit = fromPaise(totalDebitPaise);
+  const totalCredit = fromPaise(totalCreditPaise);
 
-  if (totalDebit <= 0) {
+  if (totalDebitPaise <= 0) {
     return { valid: false, totalDebit, totalCredit, error: 'Journal entry total must be positive.' };
   }
-  if (Math.abs(totalDebit - totalCredit) > 0.001) {
+  if (totalDebitPaise !== totalCreditPaise) {
     return {
       valid: false,
       totalDebit,
@@ -380,6 +394,75 @@ export function buildOpeningBalanceJournalLines(openingBank: number, openingCash
 }
 
 /**
+ * Builds balanced Monthly Billing Journal Lines (Dr 1100 Maintenance Receivables,
+ * Cr 4010 Service Charges Income, Cr 3100 Sinking Fund Reserve, Cr 4020 NOC & Other Recoveries).
+ * Eliminates credit-only Account 1100 drift in the General Ledger.
+ */
+export function buildMonthlyBillingJournalLines(params: {
+  billingMonth: string;
+  billCount: number;
+  baseTotal: number;
+  sinkingFundTotal: number;
+  nocAndOtherTotal: number;
+}): JournalLine[] {
+  const basePaise = toPaise(Math.max(0, params.baseTotal));
+  const sinkingPaise = toPaise(Math.max(0, params.sinkingFundTotal));
+  const nocOtherPaise = toPaise(Math.max(0, params.nocAndOtherTotal));
+  const grandTotalPaise = basePaise + sinkingPaise + nocOtherPaise;
+  if (grandTotalPaise <= 0) return [];
+
+  const lines: JournalLine[] = [
+    {
+      accountCode: '1100',
+      accountName: CHART_OF_ACCOUNTS['1100'].name,
+      debit: fromPaise(grandTotalPaise),
+      credit: 0,
+      memo: `${params.billingMonth} monthly maintenance demand (${params.billCount} flats)`,
+    },
+  ];
+
+  if (basePaise > 0) {
+    lines.push({
+      accountCode: '4010',
+      accountName: CHART_OF_ACCOUNTS['4010'].name,
+      debit: 0,
+      credit: fromPaise(basePaise),
+      memo: `Monthly service & maintenance charges (${params.billingMonth})`,
+    });
+  }
+  if (sinkingPaise > 0) {
+    lines.push({
+      accountCode: '3100',
+      accountName: CHART_OF_ACCOUNTS['3100'].name,
+      debit: 0,
+      credit: fromPaise(sinkingPaise),
+      memo: `Monthly sinking fund levy (${params.billingMonth})`,
+    });
+  }
+  if (nocOtherPaise > 0) {
+    lines.push({
+      accountCode: '4020',
+      accountName: CHART_OF_ACCOUNTS['4020'].name,
+      debit: 0,
+      credit: fromPaise(nocOtherPaise),
+      memo: `Non-occupancy & other approved charges (${params.billingMonth})`,
+    });
+  }
+
+  return lines;
+}
+
+/**
+ * Produces a Firestore-safe deterministic document ID for /paymentRefs/{refKey}
+ * so duplicate active UTR/Cheque references are rejected transactionally on the server.
+ */
+export function normalizePaymentRefKey(paymentRef: string): string {
+  const cleaned = (paymentRef || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (cleaned.length < 4) return '';
+  return `ref_${cleaned.slice(0, 64)}`;
+}
+
+/**
  * Checks whether a UTR/Transaction reference was already used by an active (non-rejected/non-bounced) payment or legacy bill.
  */
 export function isDuplicatePaymentReference(
@@ -409,6 +492,20 @@ export function isDuplicatePaymentReference(
   return dupInBills;
 }
 
+export function getIndianFinancialYearTag(dateIso?: string): string {
+  const date = dateIso ? new Date(dateIso) : new Date();
+  const year = date.getFullYear();
+  const month = date.getMonth() + 1; // 1-12
+  const fyStart = month >= 4 ? year : year - 1;
+  const fyEnd = fyStart + 1;
+  return `FY${String(fyStart).slice(-2)}-${String(fyEnd).slice(-2)}`;
+}
+
+export function formatSequentialReceiptNumber(fyTag: string, sequenceNumber: number): string {
+  const safeSeq = Math.max(1, Math.floor(sequenceNumber));
+  return `SM/${fyTag}/${String(safeSeq).padStart(4, '0')}`;
+}
+
 /**
  * Generates sequential Maharashtra CHS Indian Financial Year receipt numbers: SM/FY26-27/0001
  */
@@ -416,12 +513,7 @@ export function generateSequentialReceiptNumber(
   existingReceipts: PaymentReceipt[],
   dateIso?: string
 ): string {
-  const date = dateIso ? new Date(dateIso) : new Date();
-  const year = date.getFullYear();
-  const month = date.getMonth() + 1; // 1-12
-  const fyStart = month >= 4 ? year : year - 1;
-  const fyEnd = fyStart + 1;
-  const fyTag = `FY${String(fyStart).slice(-2)}-${String(fyEnd).slice(-2)}`;
+  const fyTag = getIndianFinancialYearTag(dateIso);
   const prefix = `SM/${fyTag}/`;
 
   let maxSeq = 0;
@@ -434,7 +526,7 @@ export function generateSequentialReceiptNumber(
     }
   });
 
-  return `${prefix}${String(maxSeq + 1).padStart(4, '0')}`;
+  return formatSequentialReceiptNumber(fyTag, maxSeq + 1);
 }
 
 /**

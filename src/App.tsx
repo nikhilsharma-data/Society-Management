@@ -429,7 +429,7 @@ function SocietyAppInner() {
 
       unsubs.push(
         onSnapshot(
-          makeAdminQuery('accessRequests'),
+          collection(db, 'accessRequests'),
           (snap) => setAccessRequests(snap.docs.map((d) => d.data() as AccessRequest)),
           (err) => handleFirestoreError(err, OperationType.LIST, 'accessRequests')
         )
@@ -588,6 +588,34 @@ function SocietyAppInner() {
     setWhatsAppPayload(null);
     setLastSyncedAt(null);
   };
+
+  // Shared-Device Privacy (Priority 4): auto sign-out after 30 minutes of inactivity
+  useEffect(() => {
+    if (!user) return;
+    const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const resetIdleTimer = () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => {
+        void handleSignOut();
+      }, IDLE_TIMEOUT_MS);
+    };
+
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'pointerdown',
+      'keydown',
+      'touchstart',
+      'scroll',
+    ];
+    activityEvents.forEach((evt) => window.addEventListener(evt, resetIdleTimer, { passive: true }));
+    resetIdleTimer();
+
+    return () => {
+      if (timeoutId) clearTimeout(timeoutId);
+      activityEvents.forEach((evt) => window.removeEventListener(evt, resetIdleTimer));
+    };
+  }, [user]);
 
   const handleInitialize56Flats = async (buildingName: string) => {
     if (!user) return;
@@ -985,6 +1013,7 @@ function SocietyAppInner() {
               isAdmin={isAdmin}
               isAppOwner={isAppOwner}
               canApprove={canApprove}
+              canApproveGovernance={canApproveGovernance}
               staffRole={staffRole}
               currentUserUid={user?.uid || ''}
               currentUserName={user?.displayName || 'Committee Admin'}

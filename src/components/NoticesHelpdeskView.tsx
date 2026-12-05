@@ -506,10 +506,10 @@ export const NoticesHelpdeskView: React.FC<NoticesHelpdeskViewProps> = ({
                 const isPendingApproval = comp.status === 'pending_approval';
                 const canAccountantUpdate =
                   isAdmin &&
-                  !canApprove &&
+                  !allowDeleteNotice &&
                   (comp.status === 'open' || comp.status === 'in_progress');
                 const canShowUpdateControl =
-                  !isPendingApproval && (canApprove || canAccountantUpdate);
+                  !isPendingApproval && (allowDeleteNotice || canAccountantUpdate);
 
                 return (
                   <div
@@ -555,7 +555,7 @@ export const NoticesHelpdeskView: React.FC<NoticesHelpdeskViewProps> = ({
                     {/* Approval Workflow for Pending Resident Tickets */}
                     {isPendingApproval && isAdmin && (
                       <div className="pt-2 border-t border-amber-100 space-y-2.5">
-                        {canApprove ? (
+                        {allowDeleteNotice ? (
                           <>
                             <input
                               type="text"
@@ -617,7 +617,7 @@ export const NoticesHelpdeskView: React.FC<NoticesHelpdeskViewProps> = ({
                                 <option value="resolved">
                                   {getComplaintStatusLabel('resolved', lang)}
                                 </option>
-                                {canApprove && (
+                                {allowDeleteNotice && (
                                   <option value="rejected">
                                     {getComplaintStatusLabel('rejected', lang)}
                                   </option>
@@ -655,7 +655,7 @@ export const NoticesHelpdeskView: React.FC<NoticesHelpdeskViewProps> = ({
                             onClick={() => {
                               setEditingCompId(comp.id);
                               setEditStatus(
-                                comp.status === 'rejected' && !canApprove ? 'open' : comp.status
+                                comp.status === 'rejected' && !allowDeleteNotice ? 'open' : comp.status
                               );
                               setEditRemarks(comp.adminRemarks);
                             }}

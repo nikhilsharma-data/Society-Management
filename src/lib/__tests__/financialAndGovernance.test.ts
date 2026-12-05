@@ -4,17 +4,24 @@ import {
   allocatePaymentToBills,
   buildExpensePaidJournalLines,
   buildExpenseReversalJournalLines,
+  buildMonthlyBillingJournalLines,
   buildOpeningBalanceJournalLines,
   buildPaymentClearedJournalLines,
   buildPaymentReversalJournalLines,
   canActorApproveTransaction,
   computeMultiHeadBillBreakdown,
+  formatSequentialReceiptNumber,
+  fromPaise,
   generateSequentialReceiptNumber,
+  getIndianFinancialYearTag,
   isDuplicatePaymentReference,
+  normalizePaymentRefKey,
   sanitizeCsvCell,
+  toPaise,
   validateBalancedJournal,
 } from '../accounting';
 import {
+  canApproveAnyRole,
   canApproveFinanceRole,
   canApproveGovernanceRole,
   computeArchivePreview,
@@ -32,6 +39,7 @@ import {
 } from '../../types/society';
 import { buildRedactedFirestoreErrorInfo, OperationType } from '../firebase';
 import { isDevDestructiveResetAllowed } from '../seedData';
+import { assertOnlineForFinancialWrite } from '../societyService';
 import { buildBillReminderMessage } from '../whatsapp';
 
 const FAKE_TS = {} as Timestamp;
@@ -145,9 +153,9 @@ function makeConfig(overrides: Partial<BuildingConfig> = {}): BuildingConfig {
 }
 
 describe('1. Role Governance & Mandatory Maker != Checker Controls', () => {
-  it('enforces exact 5-role approval boundaries', () => {
+  it('enforces exact 5-role approval boundaries (Treasurer = Finance, Secretary = Governance)', () => {
     expect(canApproveFinanceRole('owner')).toBe(true);
-    expect(canApproveFinanceRole('secretary')).toBe(true);
+    expect(canApproveFinanceRole('secretary')).toBe(false);
     expect(canApproveFinanceRole('treasurer')).toBe(true);
     expect(canApproveFinanceRole('accountant')).toBe(false);
     expect(canApproveFinanceRole(null)).toBe(false);
@@ -156,6 +164,12 @@ describe('1. Role Governance & Mandatory Maker != Checker Controls', () => {
     expect(canApproveGovernanceRole('secretary')).toBe(true);
     expect(canApproveGovernanceRole('treasurer')).toBe(false);
     expect(canApproveGovernanceRole('accountant')).toBe(false);
+
+    expect(canApproveAnyRole('owner')).toBe(true);
+    expect(canApproveAnyRole('secretary')).toBe(true);
+    expect(canApproveAnyRole('treasurer')).toBe(true);
+    expect(canApproveAnyRole('accountant')).toBe(false);
+    expect(canApproveAnyRole(null)).toBe(false);
   });
 
   it('denies Secretary, Treasurer, and App Owner from approving their own transactions', () => {
@@ -213,7 +227,7 @@ describe('1. Role Governance & Mandatory Maker != Checker Controls', () => {
     ).toBe(false);
   });
 
-  it('allows an independent authorized approver to approve another user transaction', () => {
+  it('allows independent Finance Approvers (Treasurer / App Owner) while denying Secretary on financial approvals', () => {
     expect(
       canActorApproveTransaction({
         actorUid: 'tr_uid',
@@ -225,11 +239,21 @@ describe('1. Role Governance & Mandatory Maker != Checker Controls', () => {
 
     expect(
       canActorApproveTransaction({
-        actorUid: 'sec_uid',
-        actorRole: 'secretary',
-        creatorUid: 'owner_uid',
+        actorUid: 'owner_uid',
+        actorRole: 'owner',
+        creatorUid: 'tr_uid',
+        payerUid: 'res_101',
       }).allowed
     ).toBe(true);
+
+    // Secretary handles Governance, not Financial approvals
+    expect(
+      canActorApproveTransaction({
+        actorUid: 'sec_uid',
+        actorRole: 'secretary',
+        creatorUid: 'acc_uid',
+      }).allowed
+    ).toBe(false);
   });
 });
 
@@ -381,6 +405,34 @@ describe('4. Double-Entry Accounting & Journal Validation', () => {
 
     const openLines = buildOpeningBalanceJournalLines(100000, 15000);
     expect(validateBalancedJournal(openLines)).toMatchObject({ valid: true, totalDebit: 115000, totalCredit: 115000 });
+
+    const billingLines = buildMonthlyBillingJournalLines({
+      billingMonth: '2026-10',
+      billCount: 56,
+      baseTotal: 123200,
+      sinkingFundTotal: 28000,
+      nocAndOtherTotal: 2200,
+    });
+    expect(validateBalancedJournal(billingLines)).toMatchObject({
+      valid: true,
+      totalDebit: 153400,
+      totalCredit: 153400,
+    });
+  });
+
+  it('uses exact integer paise math to eliminate IEEE-754 floating-point drift', () => {
+    expect(toPaise(100.1)).toBe(10010);
+    expect(fromPaise(10010)).toBe(100.1);
+    const fractionalLines = [
+      { accountCode: '1010' as const, accountName: 'Bank', debit: 0.3, credit: 0 },
+      { accountCode: '1100' as const, accountName: 'Receivable', debit: 0, credit: 0.1 },
+      { accountCode: '2010' as const, accountName: 'Advance', debit: 0, credit: 0.2 },
+    ];
+    expect(validateBalancedJournal(fractionalLines)).toMatchObject({
+      valid: true,
+      totalDebit: 0.3,
+      totalCredit: 0.3,
+    });
   });
 
   it('rejects unbalanced, single-line, zero-value, or negative journals', () => {
@@ -469,6 +521,10 @@ describe('5. Maharashtra CHS Multi-Head Billing, Sequential Receipts & CSV Safet
       { receiptNo: 'SM/FY26-27/0009' } as PaymentReceipt,
     ];
     expect(generateSequentialReceiptNumber(existing, '2026-10-15')).toBe('SM/FY26-27/0010');
+    expect(getIndianFinancialYearTag('2026-04-01')).toBe('FY26-27');
+    expect(formatSequentialReceiptNumber('FY26-27', 42)).toBe('SM/FY26-27/0042');
+    expect(normalizePaymentRefKey(' utr-1234 / 5678 ')).toBe('ref_UTR12345678');
+    expect(normalizePaymentRefKey('12')).toBe('');
   });
 
   it('neutralizes CSV formula injection payloads (CWE-1236)', () => {
@@ -506,6 +562,8 @@ describe('6. Public/Private Config Isolation & Non-Destructive Archive Safety', 
       nonOccupancyPercent: 10,
       openingBankBalance: 250000,
       openingCashBalance: 12000,
+      openingBalanceLockedAt: '2026-10-01T10:00:00.000Z',
+      openingBalanceLockedByUid: 'tr_uid',
       initialized: true,
       committeeUids: ['owner_uid', 'sec_uid'],
       updatedAt: FAKE_TS,
@@ -516,12 +574,16 @@ describe('6. Public/Private Config Isolation & Non-Destructive Archive Safety', 
     expect(residentView?.accountNumber).toBe('');
     expect(residentView?.ifscCode).toBe('');
     expect(residentView?.openingBankBalance).toBe(0);
+    expect(residentView?.openingBalanceLockedAt).toBeUndefined();
+    expect(residentView?.openingBalanceLockedByUid).toBeUndefined();
     expect(residentView?.committeeUids).toEqual([]);
 
     const committeeView = mergeBuildingConfigs(pub, priv, null, true);
     expect(committeeView?.accountNumber).toBe('999988887777');
     expect(committeeView?.ifscCode).toBe('SBIN0009999');
     expect(committeeView?.openingBankBalance).toBe(250000);
+    expect(committeeView?.openingBalanceLockedAt).toBe('2026-10-01T10:00:00.000Z');
+    expect(committeeView?.openingBalanceLockedByUid).toBe('tr_uid');
   });
 
   it('excludes unpaid bills and non-paid expenses from period archive snapshots', () => {
@@ -610,6 +672,28 @@ describe('7. Production Safety Guards, Error Redaction & UPI Fallback Hygiene', 
     const msg = buildBillReminderMessage(makeBill(), makeConfig({ upiId: '' }), 'en');
     expect(msg).not.toContain('saimansarovar.chs@sbi');
     expect(msg).toContain('Confirm UPI ID with Managing Committee');
+  });
+
+  it('blocks financial mutations while offline via assertOnlineForFinancialWrite', () => {
+    const originalNavigator = globalThis.navigator;
+    try {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: { onLine: false },
+        configurable: true,
+      });
+      expect(() => assertOnlineForFinancialWrite('payment verification')).toThrow(/offline/i);
+
+      Object.defineProperty(globalThis, 'navigator', {
+        value: { onLine: true },
+        configurable: true,
+      });
+      expect(() => assertOnlineForFinancialWrite('payment verification')).not.toThrow();
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: originalNavigator,
+        configurable: true,
+      });
+    }
   });
 });
 
