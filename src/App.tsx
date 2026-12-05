@@ -574,9 +574,9 @@ function SocietyAppInner() {
     // Offline & Shared-Device Privacy: clear sensitive session/storage keys while keeping UI language preference
     try {
       sessionStorage.clear();
-      const savedLang = localStorage.getItem('society_lang');
+      const savedLang = localStorage.getItem('sai_mansarovar_lang');
       localStorage.clear();
-      if (savedLang) localStorage.setItem('society_lang', savedLang);
+      if (savedLang) localStorage.setItem('sai_mansarovar_lang', savedLang);
     } catch {
       // Ignore storage access errors
     }

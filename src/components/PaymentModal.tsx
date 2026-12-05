@@ -24,9 +24,9 @@ import {
   type StaffRole,
 } from '../types/society';
 import {
-  recordAdminBillPayment,
   rejectLegacyBillUtr,
   submitPaymentTransaction,
+  verifyAndClearPaymentTransaction,
 } from '../lib/societyService';
 import { useLanguage } from '../i18n/LanguageContext';
 import { formatMonthLabelLocalized } from '../i18n/translations';
@@ -57,6 +57,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   allBills,
   allExpenses,
   allPayments = [],
+  allReceipts = [],
   allJournals = [],
   currentMonth,
   isAdmin,
@@ -109,26 +110,47 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
       committeeUids: bill.committeeUids,
     } as unknown as Flat);
 
+  const matchingPendingPayment =
+    allPayments.find(
+      (p) =>
+        p.flatId === bill.flatId &&
+        (p.verificationStatus === 'submitted_unverified' ||
+          p.verificationStatus === 'pending_clearance') &&
+        (p.allocations.some((a) => a.billId === bill.billId) ||
+          (bill.paymentRef && p.paymentRef.toLowerCase() === bill.paymentRef.toLowerCase()))
+    ) || null;
+
   const isLegacyPendingUtr = bill.status === 'pending_verification';
+  const isUnledgeredLegacyUtr = isLegacyPendingUtr && !matchingPendingPayment;
   const isSelfFlatUtr = Boolean(
     isLegacyPendingUtr &&
       userUid &&
-      (bill.residentUid === userUid || (bill.residentUids || []).includes(userUid))
+      (bill.residentUid === userUid ||
+        (bill.residentUids || []).includes(userUid) ||
+        matchingPendingPayment?.createdByUid === userUid ||
+        matchingPendingPayment?.payerUid === userUid)
   );
   const lockedForAccountant = isAdmin && !canApprove && isLegacyPendingUtr;
   const lockedForSelfApproval = isAdmin && isSelfFlatUtr;
   const lockedForResident = !isAdmin && (bill.status === 'paid' || isLegacyPendingUtr);
-  const formLocked = lockedForAccountant || lockedForSelfApproval || lockedForResident;
+  const formLocked =
+    lockedForAccountant ||
+    lockedForSelfApproval ||
+    lockedForResident ||
+    (isAdmin && isUnledgeredLegacyUtr);
 
-  const upiId = config?.upiId || 'saimansarovar.chs@sbi';
+  const upiId = (config?.upiId || '').trim();
   const payeeName = config?.upiPayeeName || config?.buildingName || DEFAULT_SOCIETY_NAME;
-  const upiDeepLink = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(
-    payeeName
-  )}&am=${amountInput > 0 ? amountInput : remainingBalance}&cu=INR&tn=${encodeURIComponent(
-    `Maint ${bill.flatId} ${bill.billingMonth}`
-  )}`;
+  const upiDeepLink = upiId
+    ? `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(
+        payeeName
+      )}&am=${amountInput > 0 ? amountInput : remainingBalance}&cu=INR&tn=${encodeURIComponent(
+        `Maint ${bill.flatId} ${bill.billingMonth}`
+      )}`
+    : '';
 
   const handleCopyUpi = async () => {
+    if (!upiId) return;
     try {
       await navigator.clipboard.writeText(upiId);
       setCopiedUpi(true);
@@ -176,31 +198,24 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
           : 'UPI';
 
       if (isAdmin && isLegacyPendingUtr) {
-        // Verifying a legacy bill-level pending_verification claim (strict Maker != Checker enforced)
-        await recordAdminBillPayment(
-          bill,
-          {
-            amountPaid: Math.min(totalDue, bill.amountPaid + amountInput),
-            lateFee,
-            paymentMode: effectiveMode,
-            paymentRef,
-            paidDate,
-            status:
-              bill.amountPaid + amountInput >= totalDue
-                ? 'paid'
-                : bill.amountPaid + amountInput > 0
-                ? 'partial'
-                : 'unpaid',
-          },
+        if (!matchingPendingPayment) {
+          setError(
+            'This legacy UTR claim has no linked Payment Ledger entry. Please reject the legacy UTR below and log the verified payment via the Payment Ledger so an official receipt and journal entry are generated.'
+          );
+          return;
+        }
+        await verifyAndClearPaymentTransaction({
+          payment: matchingPendingPayment,
+          actor: { uid: userUid, name: userName, role: staffRole },
           allFlats,
           allBills,
+          allPayments,
+          allReceipts,
           allExpenses,
+          allJournals,
           config,
           currentMonth,
-          { uid: userUid, name: userName, role: staffRole },
-          allPayments,
-          allJournals
-        );
+        });
       } else {
         // Submit an independent Payment Transaction into /payments (supports partial, multi-bill, advance, cheque)
         // Requires independent committee verification before affecting Cleared Bank/Cash!
@@ -349,6 +364,15 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                   </span>
                 </p>
               )}
+              {isUnledgeredLegacyUtr && !lockedForAccountant && !lockedForSelfApproval && (
+                <p className="font-semibold text-amber-900 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Legacy UTR without a Payment Ledger entry: reject this legacy claim below and
+                    re-log via the Payment Ledger to issue a sequential receipt and journal entry.
+                  </span>
+                </p>
+              )}
               {canApprove && !lockedForSelfApproval && (
                 <div className="pt-1">
                   {!showRejectBox ? (
@@ -407,39 +431,55 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
           {/* Resident UPI Payment Helper (Private Bank Account/IFSC NEVER leaked unless explicitly opted in) */}
           {!isAdmin && !lockedForResident && (
             <div className="p-4 rounded-xl border border-slate-200 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-xs text-slate-500">{t('officialUpiLabel')}</p>
-                  <p className="text-sm font-mono font-semibold text-slate-900 truncate">{upiId}</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleCopyUpi}
-                  className="min-h-[40px] px-3 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
-                >
-                  {copiedUpi ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-700" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5" />
+              {upiId ? (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs text-slate-500">{t('officialUpiLabel')}</p>
+                      <p className="text-sm font-mono font-semibold text-slate-900 truncate">
+                        {upiId}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCopyUpi}
+                      className="min-h-[40px] px-3 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                    >
+                      {copiedUpi ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-700" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      {copiedUpi ? t('copiedBtn') : t('copyBtn')}
+                    </button>
+                  </div>
+                  {config?.publicPaymentInstructions && (
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      {config.publicPaymentInstructions}
+                    </p>
                   )}
-                  {copiedUpi ? t('copiedBtn') : t('copyBtn')}
-                </button>
-              </div>
-              {config?.publicPaymentInstructions && (
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  {config.publicPaymentInstructions}
-                </p>
+                  <a
+                    href={upiDeepLink}
+                    className="w-full min-h-[44px] px-4 rounded-xl border border-[#0F4C45] text-[#0F4C45] text-xs font-semibold hover:bg-[#E8F1EF] transition-colors flex items-center justify-center gap-2"
+                  >
+                    <IndianRupee className="w-4 h-4" />
+                    <span>
+                      {t('openUpiAppBtn')}{' '}
+                      {formatINR(amountInput > 0 ? amountInput : remainingBalance)}
+                    </span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </>
+              ) : (
+                <div className="flex items-start gap-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    Society UPI ID has not been configured yet by the Managing Committee. Please
+                    confirm payment instructions with the Secretary or Treasurer before transferring
+                    funds.
+                  </span>
+                </div>
               )}
-              <a
-                href={upiDeepLink}
-                className="w-full min-h-[44px] px-4 rounded-xl border border-[#0F4C45] text-[#0F4C45] text-xs font-semibold hover:bg-[#E8F1EF] transition-colors flex items-center justify-center gap-2"
-              >
-                <IndianRupee className="w-4 h-4" />
-                <span>
-                  {t('openUpiAppBtn')} {formatINR(amountInput > 0 ? amountInput : remainingBalance)}
-                </span>
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
             </div>
           )}
 

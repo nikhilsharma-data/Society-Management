@@ -30,6 +30,9 @@ import {
   type SocietyExpense,
   type SocietyPayment,
 } from '../../types/society';
+import { buildRedactedFirestoreErrorInfo, OperationType } from '../firebase';
+import { isDevDestructiveResetAllowed } from '../seedData';
+import { buildBillReminderMessage } from '../whatsapp';
 
 const FAKE_TS = {} as Timestamp;
 
@@ -540,3 +543,73 @@ describe('6. Public/Private Config Isolation & Non-Destructive Archive Safety', 
     expect(preview.bankExpenses).toBe(5000);
   });
 });
+
+describe('7. Production Safety Guards, Error Redaction & UPI Fallback Hygiene', () => {
+  it('blocks destructive dev resets on production or mismatched Firebase project IDs', () => {
+    expect(
+      isDevDestructiveResetAllowed({
+        isDev: false,
+        allowFlag: 'true',
+        projectId: 'demo-society',
+        allowedProjectId: 'demo-society',
+      })
+    ).toBe(false);
+
+    expect(
+      isDevDestructiveResetAllowed({
+        isDev: true,
+        allowFlag: 'true',
+        projectId: 'prod-society-123',
+        allowedProjectId: 'prod-society-123',
+      })
+    ).toBe(false);
+
+    expect(
+      isDevDestructiveResetAllowed({
+        isDev: true,
+        allowFlag: 'true',
+        projectId: 'demo-society',
+        allowedProjectId: 'dev-other',
+      })
+    ).toBe(false);
+
+    expect(
+      isDevDestructiveResetAllowed({
+        isDev: true,
+        allowFlag: 'true',
+        projectId: 'demo-society',
+        allowedProjectId: 'demo-society',
+      })
+    ).toBe(true);
+  });
+
+  it('redacts user UID, email, and provider emails from structured Firestore error payloads', () => {
+    const redacted = buildRedactedFirestoreErrorInfo(
+      new Error('Permission denied for resident.test@example.com'),
+      OperationType.GET,
+      'flats/A1-101',
+      {
+        uid: 'uid_secret_123',
+        email: 'resident.test@example.com',
+        emailVerified: true,
+        isAnonymous: false,
+        tenantId: null,
+        providerData: [{ providerId: 'google.com', email: 'resident.test@example.com' }],
+      }
+    );
+
+    const serialized = JSON.stringify(redacted);
+    expect(serialized).not.toContain('uid_secret_123');
+    expect(serialized).not.toContain('resident.test@example.com');
+    expect(redacted.authInfo.email).toBe('[redacted-email]');
+    expect(redacted.authInfo.userId).toBe('[redacted-uid]');
+    expect(redacted.authInfo.providerInfo?.[0]?.email).toBe('[redacted-email]');
+  });
+
+  it('never inserts a hardcoded fallback UPI ID into WhatsApp bill reminders when config UPI is blank', () => {
+    const msg = buildBillReminderMessage(makeBill(), makeConfig({ upiId: '' }), 'en');
+    expect(msg).not.toContain('saimansarovar.chs@sbi');
+    expect(msg).toContain('Confirm UPI ID with Managing Committee');
+  });
+});
+

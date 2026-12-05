@@ -32,7 +32,7 @@ export function buildBillReminderMessage(
 ): string {
   const societyName = getSocietyTitle(config, lang);
   const balance = Math.max(0, bill.totalAmount - bill.amountPaid);
-  const upi = config?.upiId || 'saimansarovar.chs@sbi';
+  const upi = (config?.upiId || '').trim() || '(Confirm UPI ID with Managing Committee)';
   const monthText = formatMonthLabelLocalized(bill.billingMonth, lang);
 
   if (lang === 'hi') {
@@ -118,7 +118,7 @@ export function buildArrearsReminderMessage(
   lang: AppLanguage = 'en'
 ): string {
   const societyName = getSocietyTitle(config, lang);
-  const upi = config?.upiId || 'saimansarovar.chs@sbi';
+  const upi = (config?.upiId || '').trim() || '(Confirm UPI ID with Managing Committee)';
   const monthsList = item.unpaidBills
     .map(
       (b) =>

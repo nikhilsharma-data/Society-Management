@@ -4,6 +4,7 @@ import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
+export const FIREBASE_PROJECT_ID = firebaseConfig.projectId || '';
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
@@ -35,28 +36,49 @@ export interface FirestoreErrorInfo {
   };
 }
 
-export function handleFirestoreError(
+export function redactFirestoreErrorMessage(rawMessage: string): string {
+  return rawMessage.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[redacted-email]');
+}
+
+export function buildRedactedFirestoreErrorInfo(
   error: unknown,
   operationType: OperationType,
-  path: string | null
-): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+  path: string | null,
+  currentUser: {
+    uid?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerData?: Array<{ providerId?: string | null; email?: string | null }>;
+  } | null
+): FirestoreErrorInfo {
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  return {
+    error: redactFirestoreErrorMessage(rawMessage),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: currentUser?.uid ? '[redacted-uid]' : null,
+      email: currentUser?.email ? '[redacted-email]' : null,
+      emailVerified: currentUser?.emailVerified ?? null,
+      isAnonymous: currentUser?.isAnonymous ?? null,
+      tenantId: currentUser?.tenantId ? '[redacted-tenant]' : null,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
+        currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId ?? null,
+          email: provider.email ? '[redacted-email]' : null,
         })) || [],
     },
     operationType,
     path,
   };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo = buildRedactedFirestoreErrorInfo(error, operationType, path, auth.currentUser);
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }

@@ -474,6 +474,7 @@ service cloud.firestore {
       && (!('lineItems' in data) || (data.lineItems is list && data.lineItems.size() <= 15))
       && (!('chargeScheduleId' in data) || isValidString(data.chargeScheduleId, 0, 64))
       && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 500000
+      && data.totalAmount == data.baseAmount + data.sinkingFund + data.nonOccupancyCharge + data.lateFee + ('otherCharges' in data ? data.otherCharges : 0)
       && data.amountPaid is number && data.amountPaid >= 0 && data.amountPaid <= data.totalAmount
       && data.status in ['unpaid', 'pending_verification', 'partial', 'paid']
       && isValidString(data.dueDate, 0, 20)
@@ -1007,7 +1008,7 @@ service cloud.firestore {
       // Committee-Only Historical Ownership Register
       match /ownershipHistory/{historyId} {
         allow get: if isValidFlatId(flatId) && isValidId(historyId) && isCommitteeStaff();
-        allow list: if isValidFlatId(flatId) && isVerifiedUser();
+        allow list: if isValidFlatId(flatId) && isCommitteeStaff();
         allow create: if isValidFlatId(flatId)
           && isValidId(historyId)
           && isCommitteeStaff()
@@ -1021,7 +1022,7 @@ service cloud.firestore {
       // Committee-Only Historical Tenancy Register
       match /tenancyHistory/{historyId} {
         allow get: if isValidFlatId(flatId) && isValidId(historyId) && isCommitteeStaff();
-        allow list: if isValidFlatId(flatId) && isVerifiedUser();
+        allow list: if isValidFlatId(flatId) && isCommitteeStaff();
         allow create: if isValidFlatId(flatId)
           && isValidId(historyId)
           && isCommitteeStaff()
@@ -1094,13 +1095,10 @@ service cloud.firestore {
 
       allow update: if isValidId(billId) && (
         (
-          // Committee operational bill update (non-pending_verification) or committeeUids sync
-          isCommitteeStaff()
-          && existing().status != 'pending_verification'
+          // Non-financial resident linkage & committeeUids sync (cannot modify amounts, status, or receipt)
+          canApprove()
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'ownerName', 'occupancyStatus', 'nonOccupancyCharge', 'lateFee', 'totalAmount',
-            'amountPaid', 'status', 'dueDate', 'paymentMode', 'paymentRef',
-            'receiptNo', 'paidDate', 'residentUid', 'residentUids', 'committeeUids', 'updatedAt'
+            'residentUid', 'residentUids', 'committeeUids', 'updatedAt'
           ])
           && isValidMaintenanceBill(incoming(), billId)
           && incoming().billId == existing().billId
@@ -1111,10 +1109,44 @@ service cloud.firestore {
         )
         ||
         (
-          // Verifying or rejecting a pending_verification UTR claim requires Approver + Maker != Checker
+          // Verified payment allocation onto unpaid/partial bills (Approvers only; paid bills locked)
+          canApprove()
+          && existing().status in ['unpaid', 'partial']
+          && incoming().amountPaid >= existing().amountPaid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'amountPaid', 'status', 'paymentMode', 'paymentRef', 'receiptNo', 'paidDate', 'updatedAt'
+          ])
+          && isValidMaintenanceBill(incoming(), billId)
+          && incoming().billId == existing().billId
+          && incoming().flatId == existing().flatId
+          && incoming().billingMonth == existing().billingMonth
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          // Bounced cheque / payment reversal rollback (Approvers only; strictly decreases amountPaid)
+          canApprove()
+          && existing().status in ['paid', 'partial']
+          && incoming().amountPaid < existing().amountPaid
+          && incoming().status in ['unpaid', 'partial']
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'amountPaid', 'status', 'receiptNo', 'updatedAt'
+          ])
+          && isValidMaintenanceBill(incoming(), billId)
+          && incoming().billId == existing().billId
+          && incoming().flatId == existing().flatId
+          && incoming().billingMonth == existing().billingMonth
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+        )
+        ||
+        (
+          // Verifying or rejecting a pending_verification UTR claim requires Approver + Maker != Checker (including residentUids[])
           canApprove()
           && existing().status == 'pending_verification'
           && request.auth.uid != existing().residentUid
+          && (!('residentUids' in existing()) || !(request.auth.uid in existing().residentUids))
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'nonOccupancyCharge', 'lateFee', 'totalAmount', 'amountPaid', 'status',
             'paymentMode', 'paymentRef', 'receiptNo', 'paidDate', 'committeeUids', 'updatedAt'

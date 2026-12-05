@@ -1,5 +1,5 @@
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { db, FIREBASE_PROJECT_ID, handleFirestoreError, OperationType } from './firebase';
 import {
   ALL_56_FLAT_IDS,
   DEFAULT_SOCIETY_ADDRESS,
@@ -101,8 +101,31 @@ async function commitDeleteRefsInChunks(
   }
 }
 
-export const ALLOW_DEV_DESTRUCTIVE_RESET =
-  Boolean(import.meta.env.DEV) && import.meta.env.VITE_ALLOW_DEV_RESET === 'true';
+const NON_PRODUCTION_PROJECT_PREFIX = /^(demo-|dev-|staging-|local-|test-)/i;
+
+export function isDevDestructiveResetAllowed(opts: {
+  isDev: boolean;
+  allowFlag: string | undefined;
+  projectId: string;
+  allowedProjectId: string | undefined;
+}): boolean {
+  const projectId = (opts.projectId || '').trim();
+  const allowedProjectId = (opts.allowedProjectId || '').trim();
+  return (
+    opts.isDev === true &&
+    opts.allowFlag === 'true' &&
+    projectId.length > 0 &&
+    projectId === allowedProjectId &&
+    NON_PRODUCTION_PROJECT_PREFIX.test(projectId)
+  );
+}
+
+export const ALLOW_DEV_DESTRUCTIVE_RESET = isDevDestructiveResetAllowed({
+  isDev: Boolean(import.meta.env.DEV),
+  allowFlag: import.meta.env.VITE_ALLOW_DEV_RESET,
+  projectId: FIREBASE_PROJECT_ID,
+  allowedProjectId: import.meta.env.VITE_DEV_RESET_PROJECT_ID,
+});
 
 export async function wipeLegacySocietyData(params: {
   existingFlats: Flat[];
@@ -214,6 +237,43 @@ export async function clearDummyDataAndStartFresh(params: {
 
   await commitSetOpsInChunks(
     [
+      {
+        ref: doc(db, 'building', 'publicConfig'),
+        data: {
+          buildingName: freshConfig.buildingName,
+          address: freshConfig.address,
+          registrationNo: freshConfig.registrationNo,
+          totalFlats: 56,
+          upiId: freshConfig.upiId,
+          upiPayeeName: (params.existingConfig?.upiPayeeName || freshConfig.buildingName).slice(0, 80),
+          publicPaymentInstructions: (
+            params.existingConfig?.publicPaymentInstructions ||
+            'Pay via UPI and submit UTR in My Bills for verification.'
+          ).slice(0, 240),
+          allowBankTransferDisplay: Boolean(params.existingConfig?.allowBankTransferDisplay ?? false),
+          updatedAt: serverTimestamp(),
+        },
+      },
+      {
+        ref: doc(db, 'building', 'privateConfig'),
+        data: {
+          bankName: freshConfig.bankName,
+          accountNumber: freshConfig.accountNumber,
+          ifscCode: freshConfig.ifscCode,
+          secretaryName: freshConfig.secretaryName,
+          treasurerName: (params.existingConfig?.treasurerName || '').slice(0, 80),
+          defaultMaintenanceAmount: freshConfig.defaultMaintenanceAmount,
+          sinkingFundAmount: freshConfig.sinkingFundAmount,
+          repairFundAmount: params.existingConfig?.repairFundAmount ?? 0,
+          applyNonOccupancyCharge: freshConfig.applyNonOccupancyCharge,
+          nonOccupancyPercent: freshConfig.nonOccupancyPercent,
+          openingBankBalance: 0,
+          openingCashBalance: 0,
+          initialized: true,
+          committeeUids: safeCommitteeUids,
+          updatedAt: serverTimestamp(),
+        },
+      },
       { ref: doc(db, 'building', 'config'), data: freshConfig },
       {
         ref: doc(db, 'building', 'routing'),
@@ -221,7 +281,7 @@ export async function clearDummyDataAndStartFresh(params: {
       },
     ],
     'building/config',
-    2
+    4
   );
 
   // 3. Create 56 clean blank flats (A1-101..A2-704) + empty private contacts
@@ -362,7 +422,7 @@ export async function initializeSaiMansarovarSociety(
   const configData: Omit<BuildingConfig, 'updatedAt'> = {
     buildingName,
     address: DEFAULT_SOCIETY_ADDRESS,
-    registrationNo: 'MUM/W-H/HSG/(TC)/14820/2018-19',
+    registrationNo: 'DEMO-REG-0000',
     totalFlats: 56,
     defaultMaintenanceAmount: equalServiceCharge,
     sinkingFundAmount,
@@ -370,10 +430,10 @@ export async function initializeSaiMansarovarSociety(
     nonOccupancyPercent,
     openingBankBalance,
     openingCashBalance,
-    upiId: 'saimansarovar.chs@sbi',
-    bankName: 'State Bank of India',
-    accountNumber: '3910482200561',
-    ifscCode: 'SBIN0003812',
+    upiId: 'demo.society@upi',
+    bankName: 'Demo Co-operative Bank',
+    accountNumber: '000000000000',
+    ifscCode: 'DEMO0000000',
     secretaryName: adminName.slice(0, 80) || 'Hon. Secretary',
     initialized: true,
     committeeUids,
@@ -766,7 +826,7 @@ export async function initializeSaiMansarovarSociety(
     {
       id: 'notice_maintenance_due',
       title: 'Monthly Maintenance Due by 10th — Equal Charges per MCS Bye-Law 67',
-      body: 'Members are requested to pay monthly maintenance before the 10th via the society UPI ID (saimansarovar.chs@sbi), Bank Transfer, Cheque, or Cash at the society office, and submit your UTR inside the app for instant digital receipt.',
+      body: 'Members are requested to pay monthly maintenance before the 10th via the society official UPI ID (shown in My Bills), Bank Transfer, Cheque, or Cash at the society office, and submit your UTR inside the app for instant digital receipt.',
       category: 'Maintenance',
       pinned: true,
     },

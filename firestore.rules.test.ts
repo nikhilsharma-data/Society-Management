@@ -275,7 +275,11 @@ describe('Firestore Security Rules Hardening Verification (firestore.rules)', ()
     expect(flatsBlock).toContain('isLinkedResidentOnDoc(existing())');
     expect(privateContactsBlock).toContain('isLinkedResidentOnDoc(get(/databases/$(database)/documents/flats/$(flatId)).data)');
     expect(ownershipBlock).toContain('allow get: if isValidFlatId(flatId) && isValidId(historyId) && isCommitteeStaff();');
+    expect(ownershipBlock).toContain('allow list: if isValidFlatId(flatId) && isCommitteeStaff();');
+    expect(ownershipBlock).not.toContain('allow list: if isValidFlatId(flatId) && isVerifiedUser();');
     expect(tenancyBlock).toContain('allow get: if isValidFlatId(flatId) && isValidId(historyId) && isCommitteeStaff();');
+    expect(tenancyBlock).toContain('allow list: if isValidFlatId(flatId) && isCommitteeStaff();');
+    expect(tenancyBlock).not.toContain('allow list: if isValidFlatId(flatId) && isVerifiedUser();');
   });
 
   it('enforces mandatory Maker != Checker on payments, expenses, chargeSchedules, changeRequests, and bills', () => {
@@ -291,6 +295,11 @@ describe('Firestore Security Rules Hardening Verification (firestore.rules)', ()
     expect(schedulesBlock).toContain('request.auth.uid != existing().createdByUid');
     expect(changeReqBlock).toContain('request.auth.uid != existing().residentUid');
     expect(billsBlock).toContain('request.auth.uid != existing().residentUid');
+    expect(billsBlock).toContain('!(request.auth.uid in existing().residentUids)');
+    expect(billsBlock).not.toContain("existing().status != 'pending_verification'");
+    expect(rules).toContain(
+      "data.totalAmount == data.baseAmount + data.sinkingFund + data.nonOccupancyCharge + data.lateFee + ('otherCharges' in data ? data.otherCharges : 0)"
+    );
   });
 
   it('forbids deletion of all financial & audit collections and enforces balanced journals & non-destructive archives', () => {

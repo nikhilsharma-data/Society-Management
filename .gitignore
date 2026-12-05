@@ -4,5 +4,23 @@ dist/
 coverage/
 .DS_Store
 *.log
-.env*
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+
+# Environment & Secrets (never commit)
+.env
+.env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*service-account*.json
+*serviceAccount*.json
+
+# Local exported society backups & uploaded scratch attachments
+*society-backup*.json
+*.backup.json
+public/assets/aistudio/
+

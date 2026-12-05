@@ -151,8 +151,8 @@ export const BuildingSettingsView: React.FC<BuildingSettingsViewProps> = ({
   const [openingCashBalance, setOpeningCashBalance] = useState(
     config?.openingCashBalance ?? 18500
   );
-  const [upiId, setUpiId] = useState(config?.upiId || 'saimansarovar.chs@sbi');
-  const [bankName, setBankName] = useState(config?.bankName || 'State Bank of India');
+  const [upiId, setUpiId] = useState(config?.upiId || '');
+  const [bankName, setBankName] = useState(config?.bankName || '');
   const [accountNumber, setAccountNumber] = useState(config?.accountNumber || '');
   const [ifscCode, setIfscCode] = useState(config?.ifscCode || '');
   const [saving, setSaving] = useState(false);
